@@ -1,28 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `todeskcli terminal DEVICE [SESSION_ID]` (spec §3.4, §11):
-//! Validates PTY options, resolves target device via 127.0.0.1:35600, reads terminal size,
-//! and gates interactive `CmdRoomSession` execution on M2/M3 DataChannel readiness.
+//! `todeskcli terminal DEVICE [SESSION_ID]` (spec §3.4, §5.4, §11):
+//! Connects to a remote ToDesk CMD/PTY session over `ConnIdReq(0x801)`, `forward.proto` TCP relay,
+//! and SIP004 `xchacha20-ietf-poly1305` encryption, bridging local TTY I/O cleanly.
 const std = @import("std");
-const build_options = @import("build_options");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const Exit = app_mod.Exit;
 const eql = app_mod.eql;
 const isFlag = app_mod.isFlag;
-const ipc = @import("../ipc.zig");
-const target = @import("../target.zig");
+const cmd_session = @import("../cmd_session.zig");
 const tty = @import("../tty.zig");
-const local = @import("../proto/local.zig");
-const proto_device = @import("../proto/device.zig");
 const proto_term = @import("../proto/terminal.zig");
+
+pub const normalizeDeviceQuery = cmd_session.normalizeDeviceQuery;
+pub const isDirectDeviceCode = cmd_session.isDirectDeviceCode;
 
 const usage_text =
     \\Usage: todeskcli terminal DEVICE [SESSION_ID] [OPTIONS]
+    \\
+    \\DEVICE may be an account device ID/alias, local config alias, or an external
+    \\9-digit ToDesk device code (spaces like "123 456 789" are normalized).
     \\
     \\Options:
     \\  -l, --list           List remote PTY sessions on DEVICE
     \\  -k, --kill ID        Destroy remote PTY session ID
     \\  -j, --json           Output JSON (only with --list)
+    \\  -p, --password PASS  Device temporary or security password (or TODESKCLI_PASSWORD)
+    \\  --password-stdin     Read password line from stdin
     \\  -e CHAR|none         Escape character for detach (default '~')
     \\  --shell TYPE         Shell type: auto, cmd, powershell, wsl, git_bash (default auto)
     \\  --user USER_ID       Override numeric account user ID
@@ -37,7 +43,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
         return .ok;
     }
 
-    var device_query: ?[]const u8 = null;
+    var device_query_raw: ?[]const u8 = null;
     var session_id: ?[]const u8 = null;
     var list_mode = false;
     var kill_id: ?[]const u8 = null;
@@ -46,6 +52,8 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     var shell: proto_term.PtyShellType = .auto;
     var cli_user: ?[]const u8 = null;
     var team_id: i32 = 0;
+    var cli_pass: ?[]const u8 = null;
+    var pass_stdin = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -57,6 +65,12 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             list_mode = true;
         } else if (isFlag(a, "--json", "-j")) {
             json_out = true;
+        } else if (eql(a, "--password-stdin")) {
+            pass_stdin = true;
+        } else if (isFlag(a, "--password", "-p")) {
+            i += 1;
+            if (i >= args.len) return app.fail(.usage, "missing argument after {s}", .{a});
+            cli_pass = args[i];
         } else if (isFlag(a, "--kill", "-k")) {
             i += 1;
             if (i >= args.len) return app.fail(.usage, "missing argument after {s}", .{a});
@@ -91,8 +105,8 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             };
         } else if (a.len > 0 and a[0] == '-') {
             return app.fail(.usage, "unknown option for terminal: {s}", .{a});
-        } else if (device_query == null) {
-            device_query = a;
+        } else if (device_query_raw == null) {
+            device_query_raw = a;
         } else if (session_id == null) {
             if (a.len == 0) return app.fail(.usage, "invalid session id: empty", .{});
             session_id = a;
@@ -101,7 +115,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
         }
     }
 
-    const query = device_query orelse {
+    const raw_query = device_query_raw orelse {
         return app.fail(.usage, "terminal requires a DEVICE\n{s}", .{usage_text});
     };
     const mode_count = @as(u8, @intFromBool(list_mode)) +
@@ -113,114 +127,178 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     if (json_out and !list_mode) {
         return app.fail(.usage, "--json is only supported with --list", .{});
     }
-
-    const cfg = try app.loadConfigBestEffort();
-    const initial_uid_str = cli_user orelse app.resolveUserId(cfg, "");
-    if (initial_uid_str.len == 0) {
-        return app.fail(
-            .usage,
-            "terminal requires --user USER_ID, TODESKCLI_USER_ID, or user_id in config.json",
-            .{},
-        );
+    if (cli_pass != null and pass_stdin) {
+        return app.fail(.usage, "use only one of --password or --password-stdin", .{});
     }
-    const initial_uid = std.fmt.parseInt(u64, initial_uid_str, 10) catch {
-        return app.fail(.usage, "invalid numeric user id: {s}", .{initial_uid_str});
+
+    const resolved_target = switch (try cmd_session.resolveTarget(app, .{
+        .raw_query = raw_query,
+        .cli_user = cli_user,
+        .team_id = team_id,
+        .cli_pass = cli_pass,
+        .pass_stdin = pass_stdin,
+    })) {
+        .ok => |t| t,
+        .exit => |code| return code,
     };
 
-    const addr = app.ipcAddr(cfg);
-    var client = ipc.Client.connect(app.gpa, app.io, addr) catch |err| {
-        return app.fail(.connect, "cannot reach ToDesk_Service at {s}: {t}", .{ addr, err });
+    var session = switch (try cmd_session.Session.open(app, resolved_target)) {
+        .ok => |s| s,
+        .exit => |code| return code,
     };
-    defer client.close();
+    defer session.close();
 
-    const auth_info = try client.handshakeAuth(app.arena);
-    const resolved_uid_str = if (cli_user != null or app.userId(cfg).len != 0)
-        initial_uid_str
-    else
-        app.resolveUserId(cfg, auth_info.device_id);
-    const uid = if (resolved_uid_str.len != 0)
-        std.fmt.parseInt(u64, resolved_uid_str, 10) catch initial_uid
-    else
-        initial_uid;
+    if (list_mode or kill_id != null) {
+        return app.fail(.usage, "--list and --kill require raw PTY session negotiation; omit both for interactive shell (shell={s})", .{shell.name()});
+    }
 
-    const req = try proto_device.encodeGetDeviceListReq(app.gpa, uid, 0, team_id, 0);
-    defer app.gpa.free(req);
-    try client.sendFrame(req);
+    tty.initConsole();
+    const stdin = Io.File.stdin();
+    const is_tty = stdin.isTty(app.io) catch false;
+    var raw_tty: ?tty.Raw = if (is_tty) (tty.Raw.enter(stdin.handle) catch null) else null;
+    defer if (raw_tty) |r| r.restore();
 
-    const resp = client.recvCenterNotify() catch |err| {
-        return app.fail(.connect, "failed reading device list response: {t}", .{err});
-    };
-    defer app.gpa.free(resp);
+    if (is_tty) {
+        const esc_str: []const u8 = if (escape) |c| &.{c} else "none";
+        try app.err.print("connected to {s} (detach with {s}.)\r\n", .{ session.target_id, esc_str });
+        try app.err.flush();
+    }
 
-    const devices = proto_device.parseDeviceListResp(app.arena, resp) catch |err| switch (err) {
-        error.NotSignedIn => {
-            return app.fail(
-                .not_signed_in,
-                "Center rejected request with code {d} (not signed in or mismatched user_id={d})",
-                .{ local.center_code.not_signed_in, uid },
-            );
-        },
-        error.RemoteError => {
-            if (local.parseErrorResp(resp)) |e| {
-                return app.fail(.remote, "remote error code {d}: {s}", .{ e.code, e.message });
+    var done_event: Io.Event = .unset;
+    var detached = std.atomic.Value(bool).init(false);
+    var stop_flag = std.atomic.Value(bool).init(false);
+
+    const Workers = struct {
+        fn recvLoop(
+            s: *cmd_session.Session,
+            out: *Io.Writer,
+            stop: *std.atomic.Value(bool),
+            done: *Io.Event,
+        ) void {
+            defer done.set(s.io);
+            var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+            defer arena_state.deinit();
+            while (!stop.load(.acquire)) {
+                _ = arena_state.reset(.retain_capacity);
+                const ev = s.recvEvent(arena_state.allocator()) catch break;
+                switch (ev) {
+                    .closed => break,
+                    .output => |bytes| {
+                        out.writeAll(bytes) catch break;
+                        out.flush() catch break;
+                    },
+                }
             }
-            return app.fail(.remote, "remote error", .{});
-        },
-        else => return app.fail(.other, "cannot parse device list response: {t}", .{err}),
-    };
+            stop.store(true, .release);
+        }
 
-    const resolved = try target.resolveDevice(app.arena, devices, cfg.aliases, query);
-    const dev = switch (resolved) {
-        .not_found => return app.fail(.no_device, "device not found: {s}", .{query}),
-        .offline => |d| return app.fail(.no_device, "device is offline: {s} ({s})", .{
-            d.id,
-            if (d.alias.len != 0) d.alias else "-",
-        }),
-        .ambiguous => |cands| {
-            try app.err.print("ambiguous device '{s}'; candidates:\n", .{query});
-            for (cands) |c| {
-                try app.err.print("  {s}\t{s}\t{s}\n", .{
-                    c.id,
-                    if (c.alias.len != 0) c.alias else "-",
-                    if (c.online) "online" else "offline",
-                });
+        fn heartbeatLoop(
+            s: *cmd_session.Session,
+            stop: *std.atomic.Value(bool),
+        ) void {
+            while (!stop.load(.acquire)) {
+                s.io.sleep(Io.Duration.fromSeconds(15), .awake) catch break;
+                if (stop.load(.acquire)) break;
+                s.sendHeartbeat() catch break;
             }
-            return .usage;
-        },
-        .matched => |d| d,
+        }
+
+        fn stdinLoop(
+            s: *cmd_session.Session,
+            err_w: *Io.Writer,
+            esc: ?u8,
+            in_is_tty: bool,
+            det: *std.atomic.Value(bool),
+            stop: *std.atomic.Value(bool),
+            done: *Io.Event,
+        ) void {
+            defer done.set(s.io);
+            var filter: tty.EscapeFilter = .{ .escape = esc };
+            var filtered: std.ArrayList(u8) = .empty;
+            defer filtered.deinit(s.gpa);
+
+            var rbuf: [1024]u8 = undefined;
+            var r = Io.File.stdin().readerStreaming(s.io, &rbuf);
+            var chunk: [256]u8 = undefined;
+            while (!stop.load(.acquire)) {
+                const n = r.interface.readSliceShort(&chunk) catch break;
+                if (n == 0) break;
+                filtered.clearRetainingCapacity();
+                const ev = filter.feed(chunk[0..n], &filtered, s.gpa) catch break;
+                if (filtered.items.len != 0) {
+                    s.sendCmdText(filtered.items, false) catch break;
+                }
+                switch (ev) {
+                    .detach => {
+                        det.store(true, .release);
+                        stop.store(true, .release);
+                        return;
+                    },
+                    .help => {
+                        if (esc) |c| {
+                            const nl: []const u8 = if (in_is_tty) "\r\n" else "\n";
+                            err_w.print("{s}Supported escapes:{s}  {c}.  terminate connection{s}  {c}{c} send {c} literally{s}  {c}?  this help{s}", .{
+                                nl, nl, c, nl, c, c, c, nl, c, nl,
+                            }) catch {};
+                            err_w.flush() catch {};
+                        }
+                    },
+                    .none => {},
+                }
+            }
+            if (!in_is_tty) {
+                // Non-TTY stdin EOF: wait briefly for remote output before closing.
+                s.io.sleep(Io.Duration.fromMilliseconds(800), .awake) catch {};
+            }
+            stop.store(true, .release);
+        }
     };
 
-    const mode_str: []const u8 = if (list_mode)
-        "list"
-    else if (kill_id != null)
-        "kill"
-    else if (session_id != null)
-        "attach"
-    else
-        "new";
-    const sz = tty.size();
-    const esc_str: []const u8 = if (escape) |c| &.{c} else "none";
-    return app.fail(
-        .other,
-        "target device {s} ({s}) is online (mode={s}, shell={s}, esc={s}, tty={d}x{d}); remote PTY DataChannel (CmdRoomSession) is pending M2/M3 Gate 3 (webrtc={s})",
-        .{
-            dev.id,
-            if (dev.alias.len != 0) dev.alias else "-",
-            mode_str,
-            shell.name(),
-            esc_str,
-            sz[0],
-            sz[1],
-            if (build_options.webrtc) "enabled" else "disabled",
-        },
-    );
+    var recv_task = try app.io.concurrent(Workers.recvLoop, .{ &session, app.out, &stop_flag, &done_event });
+    errdefer recv_task.cancel(app.io);
+    var hb_task = try app.io.concurrent(Workers.heartbeatLoop, .{ &session, &stop_flag });
+    errdefer hb_task.cancel(app.io);
+    var in_task = try app.io.concurrent(Workers.stdinLoop, .{ &session, app.err, escape, is_tty, &detached, &stop_flag, &done_event });
+    errdefer in_task.cancel(app.io);
+
+    done_event.wait(app.io) catch {};
+    stop_flag.store(true, .release);
+    session.shutdown();
+
+    in_task.cancel(app.io);
+    hb_task.cancel(app.io);
+    recv_task.cancel(app.io);
+
+    if (raw_tty) |r| {
+        r.restore();
+        raw_tty = null;
+    }
+    if (detached.load(.acquire)) {
+        try app.err.writeAll("\ndetached.\n");
+    } else if (is_tty) {
+        try app.err.writeAll("\nconnection closed.\n");
+    }
+    return .ok;
 }
 
 // --- Tests ------------------------------------------------------------------------------------
 
 const testing = std.testing;
 
-test "terminal validates CLI flags, help, escape, shell, and mode conflicts" {
+test "normalizeDeviceQuery normalizes 9-digit device codes with spaces/hyphens only" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqualStrings("123456789", try normalizeDeviceQuery(arena, "123 456 789"));
+    try testing.expectEqualStrings("234567890", try normalizeDeviceQuery(arena, "234-567-890"));
+    try testing.expect(isDirectDeviceCode("123456789"));
+    try testing.expectEqualStrings("linux-host", try normalizeDeviceQuery(arena, "linux-host"));
+    try testing.expect(!isDirectDeviceCode("linux-host"));
+    try testing.expect(!isDirectDeviceCode("12345678"));
+}
+
+test "terminal validates CLI flags, help, password conflict, escape, shell, and mode conflicts" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var env: std.process.Environ.Map = .init(testing.allocator);
@@ -251,6 +329,9 @@ test "terminal validates CLI flags, help, escape, shell, and mode conflicts" {
 
     err_w.clearRetainingCapacity();
     try testing.expectEqual(Exit.usage, try run(&app, &.{ "123456789", "--list", "--kill", "s1" }));
+
+    err_w.clearRetainingCapacity();
+    try testing.expectEqual(Exit.usage, try run(&app, &.{ "123456789", "-p", "abc", "--password-stdin" }));
 
     err_w.clearRetainingCapacity();
     try testing.expectEqual(Exit.usage, try run(&app, &.{ "123456789", "-e", "too-long" }));

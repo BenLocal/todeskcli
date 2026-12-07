@@ -8,6 +8,7 @@ const wire = @import("../wire.zig");
 /// Verified `local_proto.LocalClientToServer` outer field numbers (spec §5.4).
 pub const client_field = struct {
     pub const auth_req: u32 = 1;
+    pub const conn_req: u32 = 2;
     pub const heartbeat: u32 = 5;
     pub const get_same_account_device_detail: u32 = 124;
     pub const get_device_list: u32 = 153;
@@ -29,6 +30,7 @@ pub const server_field = struct {
 
 /// Verified `LocalCenterMessageNotify.msg_id` values.
 pub const center_msg = struct {
+    pub const cmd_conn_res: u64 = 36;
     pub const device_detail_resp: u64 = 84;
     pub const get_device_list: u64 = 175; // 0xaf (live 5.5.0.0)
     pub const get_device_list_legacy: u64 = 174; // 0xae

@@ -16,6 +16,7 @@ const cmd_device = @import("cmd/device.zig");
 const cmd_portmap = @import("cmd/portmap.zig");
 const cmd_proxy = @import("cmd/proxy.zig");
 const cmd_terminal = @import("cmd/terminal.zig");
+const cmd_exec = @import("cmd/exec.zig");
 const cmd_debug = @import("cmd/debug.zig");
 
 pub const std_options: std.Options = .{ .log_level = .debug, .logFn = logFn };
@@ -43,13 +44,14 @@ const usage_text =
     \\  portmap DEVICE -L [BIND:]LPORT:HOST:RPORT [-L ...] [--no-reconnect]
     \\                                          Start direct port-mapping tunnel (M2)
     \\  proxy DEVICE HOST PORT                  Bridge stdin/stdout to HOST:PORT (SSH ProxyCommand, M2.5)
-    \\  terminal DEVICE [SESSION_ID] [-l|--list] [-k|--kill ID] [-e CHAR|none] [--shell TYPE]
-    \\                                          Open remote interactive PTY shell (M3)
+    \\  terminal DEVICE [SESSION_ID] [-p PASS|--password-stdin] [-l|--list] [-k|--kill ID] [-e CHAR|none] [--shell TYPE]
+    \\                                          Open remote interactive PTY shell (supports 9-digit code + password)
+    \\  exec DEVICE [OPTIONS] [--] COMMAND...   Run a non-interactive remote command and return output/exit code
     \\  debug ipc-probe [--frames N] [--get-devices] [--user USER_ID] [--connect DEST_ID] [--send FIELD:HEX] [--show-values]
     \\                                          Inspect 127.0.0.1:35600 wire framing (Gate P1/P2)
     \\
     \\Short forms:
-    \\  srv / service = server, dev = device, ls = list, pm = portmap, px = proxy, term = terminal
+    \\  srv / service = server, dev = device, ls = list, pm = portmap, px = proxy, term = terminal, x = exec
     \\  -j = --json, -n = --no-reconnect
     \\
     \\Options:
@@ -58,8 +60,8 @@ const usage_text =
     \\  -h, --help   Print this help
     \\
     \\Environment: TODESKCLI_CONFIG, TODESKCLI_IPC_ADDR (default 127.0.0.1:35600),
-    \\  TODESKCLI_USER_ID, TODESKCLI_SERVICE_NAME, TODESKCLI_USE_PROXY=1,
-    \\  TODESKCLI_TRANSPORT (auto|webrtc|relay)
+    \\  TODESKCLI_USER_ID, TODESKCLI_PASSWORD, TODESKCLI_SERVICE_NAME,
+    \\  TODESKCLI_USE_PROXY=1, TODESKCLI_TRANSPORT (auto|webrtc|relay)
     \\
 ;
 
@@ -125,6 +127,8 @@ pub fn run(app: *App, all_args: []const [:0]const u8) Exit {
         cmd_proxy.run(app, rest)
     else if (eql(cmd, "terminal") or eql(cmd, "term"))
         cmd_terminal.run(app, rest)
+    else if (eql(cmd, "exec") or eql(cmd, "x"))
+        cmd_exec.run(app, rest)
     else if (eql(cmd, "debug"))
         cmd_debug.run(app, rest)
     else
@@ -149,6 +153,9 @@ test {
     _ = @import("app.zig");
     _ = @import("interrupts.zig");
     _ = @import("tty.zig");
+    _ = @import("crypto_ss.zig");
+    _ = @import("relay.zig");
+    _ = @import("cmd_session.zig");
     _ = @import("ws.zig");
     _ = @import("erizo.zig");
     _ = @import("cmd/status.zig");
@@ -157,6 +164,7 @@ test {
     _ = @import("cmd/portmap.zig");
     _ = @import("cmd/proxy.zig");
     _ = @import("cmd/terminal.zig");
+    _ = @import("cmd/exec.zig");
     _ = @import("cmd/debug.zig");
     _ = @import("e2e_test.zig");
 }

@@ -99,6 +99,13 @@ pub const Raw = if (is_windows) struct {
         };
     }
 
+    pub fn noEcho(handle: Io.File.Handle) !Raw {
+        var saved_in: windows.DWORD = 0;
+        if (Win32.GetConsoleMode(handle, &saved_in) == .FALSE) return error.NotATerminal;
+        if (Win32.SetConsoleMode(handle, saved_in & ~Win32.ENABLE_ECHO_INPUT) == .FALSE) return error.Unexpected;
+        return .{ .handle = handle, .saved_in = saved_in };
+    }
+
     pub fn restore(r: Raw) void {
         _ = Win32.SetConsoleMode(r.handle, r.saved_in);
         if (r.out_handle) |oh| _ = Win32.SetConsoleMode(oh, r.saved_out);
@@ -132,10 +139,48 @@ pub const Raw = if (is_windows) struct {
         return .{ .fd = fd, .saved = saved };
     }
 
+    pub fn noEcho(fd: posix.fd_t) !Raw {
+        const saved = try getAttr(fd);
+        var t = saved;
+        t.lflag.ECHO = false;
+        try setAttr(fd, .NOW, t);
+        return .{ .fd = fd, .saved = saved };
+    }
+
     pub fn restore(r: Raw) void {
         setAttr(r.fd, .NOW, r.saved) catch {};
     }
 };
+
+/// Reads a single password line from stdin (disabling terminal echo when stdin is a TTY).
+pub fn readPassword(arena: Allocator, io: Io, err_w: *Io.Writer, prompt: []const u8) ![]const u8 {
+    const stdin = Io.File.stdin();
+    const is_tty = stdin.isTty(io) catch false;
+    var saved: ?Raw = null;
+    if (is_tty) {
+        try err_w.writeAll(prompt);
+        try err_w.flush();
+        saved = Raw.noEcho(stdin.handle) catch null;
+    }
+    defer if (saved) |s| {
+        s.restore();
+        err_w.writeByte('\n') catch {};
+        err_w.flush() catch {};
+    };
+
+    var rbuf: [256]u8 = undefined;
+    var r = stdin.readerStreaming(io, &rbuf);
+    var line: std.ArrayList(u8) = .empty;
+    while (line.items.len < 256) {
+        const byte = r.interface.takeByte() catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return r.err orelse err,
+        };
+        if (byte == '\n') break;
+        if (byte != '\r') try line.append(arena, byte);
+    }
+    return line.items;
+}
 
 /// Returns `{ cols, rows }` of the attached terminal, falling back to `80x24`.
 pub fn size() [2]u16 {
