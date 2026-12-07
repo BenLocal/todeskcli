@@ -30,9 +30,15 @@ pub const server_field = struct {
 /// Verified `LocalCenterMessageNotify.msg_id` values.
 pub const center_msg = struct {
     pub const device_detail_resp: u64 = 84;
-    pub const get_device_list: u64 = 174; // 0xae
+    pub const get_device_list: u64 = 175; // 0xaf (live 5.5.0.0)
+    pub const get_device_list_legacy: u64 = 174; // 0xae
     pub const port_mapping_connect_resp: u64 = 224;
     pub const result_msg: u64 = 249; // 0xf9
+};
+
+/// Known `LocalCenterMessageNotify.sub_type` values.
+pub const center_sub_type = struct {
+    pub const error_result: u64 = 12;
 };
 
 /// Known Center error codes returned inside `LocalCenterMessageNotify` (`msg_id=249`).
@@ -158,13 +164,13 @@ fn scanErrorFields(data: []const u8, depth: usize) ?ErrorResp {
 }
 
 /// Extracts a Center error envelope from `LocalCenterMessageNotify` (field 26).
+/// Errors arrive either as `msg_id=249` or with `sub_type=12` (ResultMsg attached to an RPC msg_id).
 pub fn parseErrorResp(frame: []const u8) ?ErrorResp {
     if (parseCenterNotify(frame)) |notify| {
-        if (notify.msg_id == center_msg.result_msg) {
+        if (notify.msg_id == center_msg.result_msg or notify.sub_type == center_sub_type.error_result) {
             if (notify.payload.len > 0) return scanErrorFields(notify.payload, 0);
             return null;
         }
-        // Other msg_ids (e.g. 174 = GetDeviceList) are business responses, not error envelopes.
         if (notify.msg_id != 0) return null;
         // msg_id == 0: legacy/synthetic field-26 error envelope
         const payload = wire.blob(frame, server_field.center_notify) orelse return null;
@@ -297,6 +303,41 @@ test "parseCenterNotify and parseErrorResp match live 5.5.0.0 10027 frame" {
     try testing.expectEqual(@as(u64, 10027), err_resp.code);
     try testing.expectEqualStrings("请先登陆", err_resp.message);
     try testing.expect(!isAsyncPush(frame));
+}
+
+test "parseErrorResp handles sub_type=12 error envelopes on RPC msg_ids without false-positiving business replies" {
+    const testing = std.testing;
+
+    var result_msg: wire.Builder = .init(testing.allocator);
+    defer result_msg.deinit();
+    try result_msg.int(1, 10045);
+    try result_msg.bytes(2, "invalid teamid");
+
+    var err_notify: wire.Builder = .init(testing.allocator);
+    defer err_notify.deinit();
+    try err_notify.int(1, center_msg.get_device_list);
+    try err_notify.int(2, center_sub_type.error_result);
+    try err_notify.bytes(3, result_msg.buf.items);
+
+    const err_frame = try encodeOuterBytes(testing.allocator, server_field.center_notify, err_notify.buf.items);
+    defer testing.allocator.free(err_frame);
+
+    const parsed = parseErrorResp(err_frame) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 10045), parsed.code);
+    try testing.expectEqualStrings("invalid teamid", parsed.message);
+
+    // Non-error business reply with msg_id=175 and sub_type=0 must NOT match parseErrorResp
+    var ok_payload: wire.Builder = .init(testing.allocator);
+    defer ok_payload.deinit();
+    try ok_payload.int(1, 1234567);
+    var ok_notify: wire.Builder = .init(testing.allocator);
+    defer ok_notify.deinit();
+    try ok_notify.int(1, center_msg.get_device_list);
+    try ok_notify.bytes(3, ok_payload.buf.items);
+
+    const ok_frame = try encodeOuterBytes(testing.allocator, server_field.center_notify, ok_notify.buf.items);
+    defer testing.allocator.free(ok_frame);
+    try testing.expect(parseErrorResp(ok_frame) == null);
 }
 
 test "isAsyncPush identifies field 10 and field 31 pushes" {

@@ -52,6 +52,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     defer client.close();
 
     const auth_info = try client.handshakeAuth(app.arena);
+    const resolved_uid = app.resolveUserId(cfg, auth_info.device_id);
 
     // Probe Center login state without needing userid: send LocalPortMappingConnectReq (field 170)
     // targeting our own device_id. A signed-in daemon returns msg_id=224 ("连接对象不能是自己");
@@ -77,7 +78,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
         .ipc_addr = addr,
         .logged_in = logged_in,
         .device_id = auth_info.device_id,
-        .user_id = configured_uid,
+        .user_id = resolved_uid,
         .account_name = "",
     };
 

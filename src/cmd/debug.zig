@@ -64,7 +64,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     }
 
     const cfg = try app.loadConfigBestEffort();
-    const uid_str = cli_user orelse app.userId(cfg);
+    const uid_str = cli_user orelse app.resolveUserId(cfg, "");
     const uid: u64 = if (uid_str.len != 0)
         std.fmt.parseInt(u64, uid_str, 10) catch return app.fail(.usage, "invalid numeric user id: {s}", .{uid_str})
     else
@@ -129,7 +129,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     }
 
     if (get_devices) {
-        const req = try device.encodeGetDeviceListReq(app.gpa, uid, 0, -1, 0);
+        const req = try device.encodeGetDeviceListReq(app.gpa, uid, 0, 0, 0);
         defer app.gpa.free(req);
         try client.sendFrame(req);
 

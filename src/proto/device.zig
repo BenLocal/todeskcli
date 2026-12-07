@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Device list structures and LocalGetDeviceListReq / center::GetDeviceListRes codec (spec §3.4, §5.4).
-//! Verified from unstripped ToDesk 5.5.0.0:
-//!   LocalClientToServer field 153 (LocalGetDeviceListReq): 1:userid, 2:cursor, 3:team_id, 4:flag
-//!   center.GetDeviceListRes (inside LocalCenterMessageNotify field 26, msg_id=174):
-//!     field 1 (varint) = team_id/cursor
-//!     field 2 (varint) = next_cursor
+//! Verified from live ToDesk 5.5.0.0:
+//!   LocalClientToServer field 153 (LocalGetDeviceListReq): 1:userid, 2:cursor, 3:team_id (0=personal), 4:flag
+//!   center.GetDeviceListRes (inside LocalCenterMessageNotify field 26, msg_id=175):
+//!     field 1 (varint) = userid / cursor
+//!     field 2 (varint) = next_cursor (-1 when complete)
 //!     field 3 (repeated center.AddMachine): 1:id, 2:pass (ignored), 3:mark(alias), 4:group_id, 5:text, 6:online
 //!     field 4 (repeated center.EditGroup):  1:group_id, 2:groupname
 const std = @import("std");
@@ -104,7 +104,7 @@ fn parseAddMachine(arena: Allocator, bytes: []const u8, groups: []const GroupEnt
     };
 }
 
-/// Decodes a `LocalServerToClient` device-list response frame (`LocalCenterMessageNotify` field 26, `msg_id=174`).
+/// Decodes a `LocalServerToClient` device-list response frame (`LocalCenterMessageNotify` field 26, `msg_id=175`).
 /// Returns `error.NotSignedIn` when Center returns `code=10027`, or `error.RemoteError` for other
 /// Center error envelopes.
 pub fn parseDeviceListResp(arena: Allocator, frame: []const u8) ![]const Device {
@@ -113,7 +113,9 @@ pub fn parseDeviceListResp(arena: Allocator, frame: []const u8) ![]const Device 
         return error.RemoteError;
     }
     const notify = local.parseCenterNotify(frame) orelse return error.UnexpectedResponse;
-    if (notify.msg_id != local.center_msg.get_device_list or notify.payload.len == 0) {
+    if ((notify.msg_id != local.center_msg.get_device_list and notify.msg_id != local.center_msg.get_device_list_legacy) or
+        notify.payload.len == 0)
+    {
         return error.UnexpectedResponse;
     }
     const res_bytes = notify.payload;
@@ -193,15 +195,20 @@ pub fn encodeTestDeviceListResp(gpa: Allocator, devices: []const Device) Allocat
 
 // --- Tests ------------------------------------------------------------------------------------
 
-test "encodeGetDeviceListReq encodes userid, cursor, and team_id=-1 inside field 153" {
+test "encodeGetDeviceListReq omits zero team_id and encodes non-zero team_id inside field 153" {
     const testing = std.testing;
-    const req = try encodeGetDeviceListReq(testing.allocator, 12345, 0, -1, 0);
-    defer testing.allocator.free(req);
+    const personal = try encodeGetDeviceListReq(testing.allocator, 12345, 0, 0, 0);
+    defer testing.allocator.free(personal);
 
-    const inner = wire.blob(req, local.client_field.get_device_list) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(?u64, 12345), wire.uint(inner, 1));
-    try testing.expectEqual(@as(?u64, null), wire.uint(inner, 2));
-    try testing.expectEqual(@as(?u64, std.math.maxInt(u64)), wire.uint(inner, 3));
+    const inner_p = wire.blob(personal, local.client_field.get_device_list) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?u64, 12345), wire.uint(inner_p, 1));
+    try testing.expectEqual(@as(?u64, null), wire.uint(inner_p, 2));
+    try testing.expectEqual(@as(?u64, null), wire.uint(inner_p, 3));
+
+    const team_req = try encodeGetDeviceListReq(testing.allocator, 12345, 0, -1, 0);
+    defer testing.allocator.free(team_req);
+    const inner_t = wire.blob(team_req, local.client_field.get_device_list) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?u64, std.math.maxInt(u64)), wire.uint(inner_t, 3));
 }
 
 test "parseDeviceListResp decodes AddMachine + EditGroup and maps 10027" {

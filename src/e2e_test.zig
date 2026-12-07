@@ -3,7 +3,7 @@
 //! Mimics ToDesk 5.5.0.0 live behavior: LocalAuthReq exact bytes, 4+1 handshake frames
 //! (field 1 LocalAuthRsp + 2x field 31 ABTest + field 10 sync + field 89 HttpDns),
 //! field 170 self-connect status probe (msg_id=224 vs 10027), field 153 device list
-//! with (userid, cursor=0, team_id=-1, 0), and debug ipc-probe (--connect / --get-devices).
+//! with (userid, cursor=0, team_id=0, 0), and debug ipc-probe (--connect / --get-devices).
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -132,7 +132,9 @@ fn fakeServiceOnce(srv: *net.Server, io: Io, gpa: Allocator, mode: Mode) !void {
     } else if (wire.hasField(req, &.{local.client_field.get_device_list})) {
         const inner = wire.blob(req, local.client_field.get_device_list) orelse return error.TestUnexpectedResult;
         if (wire.uint(inner, 1) == null) return error.TestUnexpectedResult;
-        if (wire.uint(inner, 3) != std.math.maxInt(u64)) return error.TestUnexpectedResult;
+        if (wire.uint(inner, 3)) |tid| {
+            if (tid != 0) return error.TestUnexpectedResult;
+        }
 
         switch (mode) {
             .not_signed_in => try sendNotSignedIn(gpa, conn, io),
@@ -314,5 +316,48 @@ test "E2E: debug ipc-probe --connect and --get-devices work against Fake IPC" {
         try testing.expectEqual(Exit.not_signed_in, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stdout, "received 5 handshake frame(s)") != null);
         try testing.expect(std.mem.indexOf(u8, res.stdout, "code=10027") != null);
+    }
+}
+
+test "E2E: terminal resolves target device (offline, unknown, and online M3 gate)" {
+    const io = testing.io;
+    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+
+    var addr_buf: [64]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+
+    // 1. Offline device -> Exit.no_device (4)
+    {
+        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
+        const res = try invokeCli(io, testing.allocator, addr, &.{ "term", "win-host", "--user", "10001" });
+        defer res.deinit(testing.allocator);
+        try server_task.await(io);
+
+        try testing.expectEqual(Exit.no_device, res.exit);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "offline") != null);
+    }
+
+    // 2. Unknown device -> Exit.no_device (4)
+    {
+        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
+        const res = try invokeCli(io, testing.allocator, addr, &.{ "terminal", "missing-box", "--user", "10001" });
+        defer res.deinit(testing.allocator);
+        try server_task.await(io);
+
+        try testing.expectEqual(Exit.no_device, res.exit);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "not found") != null);
+    }
+
+    // 3. Online device -> resolves ID/alias and hits M2/M3 DataChannel gate
+    {
+        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
+        const res = try invokeCli(io, testing.allocator, addr, &.{ "term", "linux-host", "--user", "10001", "--shell", "auto" });
+        defer res.deinit(testing.allocator);
+        try server_task.await(io);
+
+        try testing.expectEqual(Exit.other, res.exit);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "123456789") != null);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "CmdRoomSession") != null);
     }
 }

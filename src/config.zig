@@ -114,6 +114,128 @@ pub fn save(io: Io, path: []const u8, cfg: Config) !void {
     try cwd.rename(tmp, cwd, path, io);
 }
 
+fn isValidNumericUserId(s: []const u8) bool {
+    if (s.len == 0 or std.mem.eql(u8, s, "0")) return false;
+    var all_zero = true;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+        if (c != '0') all_zero = false;
+    }
+    return !all_zero;
+}
+
+/// Extracts `userid` from ToDesk's local `devicealias.json` (`[{"deviceid":"...","userid":"...","frequency":N}]`).
+/// Prefers the entry matching `local_device_id`; otherwise picks the entry with highest `frequency`.
+pub fn parseDeviceAliasUserId(arena: Allocator, json_bytes: []const u8, local_device_id: []const u8) ?[]const u8 {
+    if (std.mem.trim(u8, json_bytes, " \t\r\n").len == 0) return null;
+    const val = std.json.parseFromSliceLeaky(std.json.Value, arena, json_bytes, .{
+        .allocate = .alloc_always,
+    }) catch return null;
+    if (val != .array) return null;
+
+    var best_uid: ?[]const u8 = null;
+    var best_freq: i64 = -1;
+    for (val.array.items) |item| {
+        if (item != .object) continue;
+        const uid_val = item.object.get("userid") orelse continue;
+        const uid = switch (uid_val) {
+            .string => |s| s,
+            else => continue,
+        };
+        if (!isValidNumericUserId(uid)) continue;
+
+        if (local_device_id.len != 0) {
+            if (item.object.get("deviceid")) |dv| {
+                if (dv == .string and std.mem.eql(u8, dv.string, local_device_id)) {
+                    return uid;
+                }
+            }
+        }
+        const freq: i64 = if (item.object.get("frequency")) |fv| switch (fv) {
+            .integer => |n| n,
+            else => 0,
+        } else 0;
+        if (best_uid == null or freq > best_freq) {
+            best_uid = uid;
+            best_freq = freq;
+        }
+    }
+    return best_uid;
+}
+
+/// Extracts a numeric `userid` from per-account JSON filenames (`apps_<id>.json`, `gamehistory_<id>.json`).
+pub fn extractUserIdFromFilename(name: []const u8) ?[]const u8 {
+    const prefixes = [_][]const u8{ "apps_", "gamehistory_" };
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix) and std.mem.endsWith(u8, name, ".json")) {
+            const inner = name[prefix.len .. name.len - ".json".len];
+            if (isValidNumericUserId(inner)) return inner;
+        }
+    }
+    return null;
+}
+
+fn appendCandidateToDeskDirs(arena: Allocator, env: *const Environ.Map, out: *std.ArrayList([]const u8)) !void {
+    switch (builtin.os.tag) {
+        .macos => {
+            if (env.get("HOME")) |home| {
+                if (home.len != 0) {
+                    try out.append(arena, try std.fs.path.join(arena, &.{ home, "Library", "Application Support", "ToDesk" }));
+                }
+            }
+        },
+        .windows => {
+            if (env.get("APPDATA")) |appdata| {
+                if (appdata.len != 0) try out.append(arena, try std.fs.path.join(arena, &.{ appdata, "ToDesk" }));
+            }
+            if (env.get("LOCALAPPDATA")) |localdata| {
+                if (localdata.len != 0) try out.append(arena, try std.fs.path.join(arena, &.{ localdata, "ToDesk" }));
+            }
+        },
+        else => {
+            if (env.get("XDG_CONFIG_HOME")) |xdg| {
+                if (xdg.len != 0 and std.fs.path.isAbsolute(xdg)) {
+                    try out.append(arena, try std.fs.path.join(arena, &.{ xdg, "todesk" }));
+                }
+            }
+            if (env.get("HOME")) |home| {
+                if (home.len != 0) {
+                    try out.append(arena, try std.fs.path.join(arena, &.{ home, ".config", "todesk" }));
+                }
+            }
+        },
+    }
+}
+
+/// Auto-discovers the active numeric `userid` from non-sensitive files in the local ToDesk user data
+/// directory (`devicealias.json` or `apps_<userid>.json`). Never reads encrypted configs or tokens.
+/// Directories are resolved strictly from `env` so hermetic tests with an empty env remain isolated.
+pub fn discoverToDeskUserId(arena: Allocator, io: Io, env: *const Environ.Map, local_device_id: []const u8) ?[]const u8 {
+    var dirs: std.ArrayList([]const u8) = .empty;
+    appendCandidateToDeskDirs(arena, env, &dirs) catch return null;
+
+    const cwd = Io.Dir.cwd();
+    for (dirs.items) |dir_path| {
+        const alias_path = std.fs.path.join(arena, &.{ dir_path, "devicealias.json" }) catch continue;
+        if (cwd.readFileAlloc(io, alias_path, arena, .limited(max_size))) |bytes| {
+            if (parseDeviceAliasUserId(arena, bytes, local_device_id)) |uid| {
+                return arena.dupe(u8, uid) catch null;
+            }
+        } else |_| {}
+
+        var dir = cwd.openDir(io, dir_path, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (extractUserIdFromFilename(entry.name)) |uid| {
+                return arena.dupe(u8, uid) catch null;
+            }
+        }
+    }
+    return null;
+}
+
 // --- Tests ------------------------------------------------------------------------------------
 
 test "resolvePath honors TODESKCLI_CONFIG, XDG_CONFIG_HOME, and HOME" {
@@ -172,4 +294,30 @@ test "save atomic round-trip and insecure permissions check" {
         try f.setPermissions(io, .fromMode(0o644));
         try testing.expectError(error.InsecurePermissions, load(arena, io, cfg_path));
     }
+}
+
+test "parseDeviceAliasUserId and extractUserIdFromFilename discover numeric user_id safely" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const sample =
+        \\[
+        \\  {"deviceid": "111222333", "frequency": 1, "userid": "10001"},
+        \\  {"deviceid": "444555666", "frequency": 5, "userid": "20002"}
+        \\]
+    ;
+    try testing.expectEqualStrings("10001", parseDeviceAliasUserId(arena, sample, "111222333").?);
+    try testing.expectEqualStrings("20002", parseDeviceAliasUserId(arena, sample, "").?);
+    try testing.expect(parseDeviceAliasUserId(arena, "[]", "") == null);
+    try testing.expect(parseDeviceAliasUserId(arena, "[{\"userid\":\"0\"}]", "") == null);
+
+    try testing.expectEqualStrings("1234567", extractUserIdFromFilename("apps_1234567.json").?);
+    try testing.expectEqualStrings("998877", extractUserIdFromFilename("gamehistory_998877.json").?);
+    try testing.expect(extractUserIdFromFilename("apps_abc.json") == null);
+    try testing.expect(extractUserIdFromFilename("apps_0.json") == null);
+
+    var empty_env: Environ.Map = .init(arena);
+    try testing.expect(discoverToDeskUserId(arena, testing.io, &empty_env, "") == null);
 }

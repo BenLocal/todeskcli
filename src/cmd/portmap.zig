@@ -49,14 +49,14 @@ fn runList(app: *App, args: []const [:0]const u8) !Exit {
     }
 
     const cfg = try app.loadConfigBestEffort();
-    const user_id = cli_user orelse app.userId(cfg);
     const addr = app.ipcAddr(cfg);
     var client = ipc.Client.connect(app.gpa, app.io, addr) catch |err| {
         return app.fail(.connect, "cannot reach ToDesk_Service at {s}: {t}", .{ addr, err });
     };
     defer client.close();
 
-    _ = try client.handshakeAuth(app.arena);
+    const auth_info = try client.handshakeAuth(app.arena);
+    const user_id = cli_user orelse app.resolveUserId(cfg, auth_info.device_id);
 
     const req = try pm.encodeRuleListReq(app.gpa, user_id, dev_query orelse "");
     defer app.gpa.free(req);

@@ -53,6 +53,14 @@ pub const App = struct {
         return cfg.user_id;
     }
 
+    /// Resolves numeric user ID, falling back to non-sensitive local ToDesk data files
+    /// (`devicealias.json` / `apps_<userid>.json`) when neither env nor config sets one.
+    pub fn resolveUserId(app: *App, cfg: config.Config, local_device_id: []const u8) []const u8 {
+        const explicit = app.userId(cfg);
+        if (explicit.len != 0) return explicit;
+        return config.discoverToDeskUserId(app.arena, app.io, app.env, local_device_id) orelse "";
+    }
+
     pub fn loadConfigBestEffort(app: *App) !config.Config {
         const path = app.configPath() catch |err| switch (err) {
             error.NoConfigPath => return .{},

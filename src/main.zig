@@ -11,9 +11,11 @@ const isFlag = app_mod.isFlag;
 const interrupts = @import("interrupts.zig");
 
 const cmd_status = @import("cmd/status.zig");
+const cmd_server = @import("cmd/server.zig");
 const cmd_device = @import("cmd/device.zig");
 const cmd_portmap = @import("cmd/portmap.zig");
 const cmd_proxy = @import("cmd/proxy.zig");
+const cmd_terminal = @import("cmd/terminal.zig");
 const cmd_debug = @import("cmd/debug.zig");
 
 pub const std_options: std.Options = .{ .log_level = .debug, .logFn = logFn };
@@ -28,6 +30,8 @@ const usage_text =
     \\
     \\Commands:
     \\  status [--json]                         Check ToDesk_Service IPC and login state
+    \\  server <start|stop|restart|status> [OPTIONS]
+    \\                                          Control local ToDesk_Service daemon (launchd/systemd/sc)
     \\  device list [--user USER_ID] [--json]   List devices under the current account
     \\  portmap list [DEVICE] [--user USER_ID] [--json]
     \\                                          List port-mapping rules
@@ -39,11 +43,13 @@ const usage_text =
     \\  portmap DEVICE -L [BIND:]LPORT:HOST:RPORT [-L ...] [--no-reconnect]
     \\                                          Start direct port-mapping tunnel (M2)
     \\  proxy DEVICE HOST PORT                  Bridge stdin/stdout to HOST:PORT (SSH ProxyCommand, M2.5)
+    \\  terminal DEVICE [SESSION_ID] [-l|--list] [-k|--kill ID] [-e CHAR|none] [--shell TYPE]
+    \\                                          Open remote interactive PTY shell (M3)
     \\  debug ipc-probe [--frames N] [--get-devices] [--user USER_ID] [--connect DEST_ID] [--send FIELD:HEX] [--show-values]
     \\                                          Inspect 127.0.0.1:35600 wire framing (Gate P1/P2)
     \\
     \\Short forms:
-    \\  dev = device, ls = list, pm = portmap, px = proxy
+    \\  srv / service = server, dev = device, ls = list, pm = portmap, px = proxy, term = terminal
     \\  -j = --json, -n = --no-reconnect
     \\
     \\Options:
@@ -52,7 +58,8 @@ const usage_text =
     \\  -h, --help   Print this help
     \\
     \\Environment: TODESKCLI_CONFIG, TODESKCLI_IPC_ADDR (default 127.0.0.1:35600),
-    \\  TODESKCLI_USER_ID, TODESKCLI_USE_PROXY=1, TODESKCLI_TRANSPORT (auto|webrtc|relay)
+    \\  TODESKCLI_USER_ID, TODESKCLI_SERVICE_NAME, TODESKCLI_USE_PROXY=1,
+    \\  TODESKCLI_TRANSPORT (auto|webrtc|relay)
     \\
 ;
 
@@ -108,12 +115,16 @@ pub fn run(app: *App, all_args: []const [:0]const u8) Exit {
     const rest = args[1..];
     const res = if (eql(cmd, "status"))
         cmd_status.run(app, rest)
+    else if (eql(cmd, "server") or eql(cmd, "srv") or eql(cmd, "service"))
+        cmd_server.run(app, rest)
     else if (eql(cmd, "device") or eql(cmd, "dev"))
         cmd_device.run(app, rest)
     else if (eql(cmd, "portmap") or eql(cmd, "pm"))
         cmd_portmap.run(app, rest)
     else if (eql(cmd, "proxy") or eql(cmd, "px"))
         cmd_proxy.run(app, rest)
+    else if (eql(cmd, "terminal") or eql(cmd, "term"))
+        cmd_terminal.run(app, rest)
     else if (eql(cmd, "debug"))
         cmd_debug.run(app, rest)
     else
@@ -129,6 +140,7 @@ test {
     _ = @import("proto/local.zig");
     _ = @import("proto/device.zig");
     _ = @import("proto/portmap.zig");
+    _ = @import("proto/terminal.zig");
     _ = @import("proto/forward.zig");
     _ = @import("ipc.zig");
     _ = @import("config.zig");
@@ -136,12 +148,15 @@ test {
     _ = @import("output.zig");
     _ = @import("app.zig");
     _ = @import("interrupts.zig");
+    _ = @import("tty.zig");
     _ = @import("ws.zig");
     _ = @import("erizo.zig");
     _ = @import("cmd/status.zig");
+    _ = @import("cmd/server.zig");
     _ = @import("cmd/device.zig");
     _ = @import("cmd/portmap.zig");
     _ = @import("cmd/proxy.zig");
+    _ = @import("cmd/terminal.zig");
     _ = @import("cmd/debug.zig");
     _ = @import("e2e_test.zig");
 }
