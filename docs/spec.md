@@ -88,7 +88,8 @@ POSIX 下启动时忽略 `SIGPIPE`，将下游管道关闭暴露为可处理的�
 | 命令 | 里程碑 | 行为与输出约定 |
 | --- | --- | --- |
 | `todeskcli status [--json]` | M1 | 探测 `127.0.0.1:35600` 连通性、执行 `LocalAuthReq` 握手读取本机 `device_id`，并通过 `field 170`（`LocalPortMappingConnectReq` 自身设备）探测账号登录态。默认制表符输出关键状态；`--json` 在 `stdout` 输出单个 JSON 对象：`{"service_reachable":bool,"ipc_addr":str,"logged_in":bool,"device_id":str,"user_id":str,"account_name":str}` |
-| `todeskcli device list [--user USER_ID] [--json]` | M1 | 列出当前账号下设备（`USER_ID` 取自 `--user` / `TODESKCLI_USER_ID` / `config.json`）。表格列：`ID\tALIAS\tONLINE\tGROUP`；`--json` 输出 JSON 数组：`[{"id":str,"alias":str,"online":bool,"group":str}]` |
+| `todeskcli server <start\|stop\|restart\|status> [--json] [--no-sudo] [--no-wait] [--dry-run]` | M1 | 管理本机 `ToDesk_Service` 系统守护进程（macOS `launchctl` / Linux `systemctl` / Windows `sc`），并在启动/停止/重启后等待 `127.0.0.1:35600` IPC 就绪或下线 |
+| `todeskcli device list [--user USER_ID] [--team TEAM_ID] [--json]` | M1 | 列出当前账号下设备（`USER_ID` 优先取 `--user` / `TODESKCLI_USER_ID` / `config.json`，未配置时自动从本机非敏感 ToDesk 数据目录的 `devicealias.json` 或 `apps_<userid>.json` 提取；`TEAM_ID` 默认 `0` 表示个人设备）。表格列：`ID\tALIAS\tONLINE\tGROUP`；`--json` 输出 JSON 数组：`[{"id":str,"alias":str,"online":bool,"group":str}]` |
 | `todeskcli portmap list [DEVICE] [--user USER_ID] [--json]` | M1 | 查询指定设备或全部设备的端口映射规则。表格列：`RULE_ID\tDEVICE\tNAME\tPROTO\tLOCAL\tTARGET`；`--json` 输出 JSON 数组：`[{"rule_id":str,"device_id":str,"name":str,"proto":str,"bind":str,"local_port":u16,"target_host":str,"target_port":u16}]` |
 | `todeskcli portmap add DEVICE -L [BIND:]LPORT:HOST:RPORT [--name NAME] [--proto tcp\|udp]` | M1 | 通过 `LocalMutatePortMappingRuleReq` 新增（或更新）端口映射规则。`BIND` 默认 `127.0.0.1`，`--proto` 默认 `tcp`；成功在 `stdout` 输出创建后的 `RULE_ID` |
 | `todeskcli portmap rm DEVICE RULE_ID` | M1 | 通过 `LocalMutatePortMappingRuleReq`（`DELETE`）删除指定规则；`RULE_ID` 不存在返回退出码 `4` |
@@ -112,6 +113,7 @@ Host office-pc
 
 | 短形式 | 完整形式 |
 | --- | --- |
+| `srv` / `service` | `server` |
 | `dev` | `device` |
 | `ls` | `list`（用于 `device ls`、`portmap ls`） |
 | `pm` | `portmap` |
@@ -128,6 +130,8 @@ Host office-pc
 | --- | --- | --- |
 | `TODESKCLI_CONFIG` | 显式指定配置文件路径 | 按 §4 解析 |
 | `TODESKCLI_IPC_ADDR` | 覆盖本地 `ToDesk_Service` 控制面地址 | `127.0.0.1:35600` |
+| `TODESKCLI_SERVICE_NAME` | 覆盖系统服务名 / label（用于 `server` 命令） | macOS `com.youqu.todesk.service` / Linux `todeskd.service` / Windows `ToDesk_Service` |
+| `TODESKCLI_SERVICE_PLIST` | 覆盖 macOS LaunchDaemon plist 路径 | `/Library/LaunchDaemons/com.youqu.todesk.service.plist` |
 | `TODESKCLI_USER_ID` | 指定数字 `userid`（用于 `device list` / `portmap list`） | 读取 `config.json` 的 `user_id` |
 | `TODESKCLI_USE_PROXY` | 设为 `1`/`true`/`yes`/`on` 时允许 WSS 信令走系统代理 | 忽略代理 |
 | `TODESKCLI_TRANSPORT` | 强制数据面后端：`auto`、`webrtc`、`relay` | `auto` |
@@ -171,7 +175,7 @@ Host office-pc
 1. **已实测确认（Linux `5.2.4.0` 与 macOS `5.5.0.0`）**：建连后发送 `LocalClientToServer` field `1`（`LocalAuthReq`，实测字节 `06 00 00 00 0a 04 08 01 10 02`，内部 `field 1 = 1, field 2 = 2`），`ToDesk_Service` 立即返回 `LocalAuthRsp`（`field 1` → `CenterConnStatus` → `field 3` 为本机 `device_id`）及若干异步推送帧（`field 31` `LocalNetSettingNotify`、`field 10` `LocalWallpaperEvent`、`field 89` `LocalHttpDnsDomainIpListNotify`）。客户端按外层字段号消费握手响应并在等待 RPC 时过滤异步推送帧，不可硬编码帧数。
 2. **Gate P1 已打通（macOS `5.5.0.0` 实测 + GUI 符号反汇编）**：
    - 本地 `127.0.0.1:35600` **无每连接登录屏障**：对已登录账号的 `ToDesk_Service` 直接发送 `field 170`（`LocalPortMappingConnectReq`，目标填本机 `device_id`）会收到 `msg_id=224`（`"连接对象不能是自己"`），发送 `field 124`（`GetSameAccountDeviceDetailReq`）会收到 `msg_id=84`（266 字节设备详情），证明可以直接拿票据；
-   - 此前 `field 153`（`LocalGetDeviceListReq`）报 `10027` 是因为该消息须携带与当前会话匹配的 `userid`：从 `ToDesk` GUI `DeviceListLogic::GetTeamDeviceList` 反汇编确认其内部 4 字段为 `field 1 (int64) = userid`、`field 2 (int64) = cursor (0)`、`field 3 (int32) = team_id (-1)`、`field 4 (int32) = 0`。
+   - 此前 `field 153`（`LocalGetDeviceListReq`）报 `10027` 是因为该消息须携带与当前会话匹配的 `userid`：从 `ToDesk` GUI `DeviceListLogic::GetTeamDeviceList` 反汇编及实测确认其内部 4 字段为 `field 1 (int64) = userid`、`field 2 (int64) = cursor (0)`、`field 3 (int32) = team_id (0=个人，-1 会报 10045 invalid teamid)`、`field 4 (int32) = 0`。`LocalAuthRsp` 仅返回本机 `device_id` 不下发 `userid`，CLI 在未显式配置 `user_id` 时会自动从本机 ToDesk 数据目录的 `devicealias.json` / `apps_<userid>.json` 识别当前数字 `userid`。
    - `field 57`（`LocalDeviceList`）为企业版 `center_b` 通道，个人账号下服务端为空指针不回包。
 
 ### 5.3 心跳与请求-响应多路复用
@@ -191,13 +195,13 @@ Host office-pc
 | `1` | C→S | `LocalAuthReq` | **已实测**：本地客户端握手，`field 1=1, field 2=2` |
 | `5` | C→S | `LocalHeartbeat` | **已提取**：本地连接保活心跳 |
 | `124` | C→S | `GetSameAccountDeviceDetailReq` | **已实测**：`field 1 = device_id`，返回 `msg_id=84` 设备详情（无需 `userid`） |
-| `153` | C→S | `LocalGetDeviceListReq` | **已反汇编确认**：`1:int64=userid, 2:int64=cursor(0), 3:int32=team_id(-1), 4:int32=0` |
+| `153` | C→S | `LocalGetDeviceListReq` | **已实测确认**：`1:int64=userid, 2:int64=cursor(0), 3:int32=team_id(0), 4:int32=0` |
 | `170` | C→S | `LocalPortMappingConnectReq` | **已实测**：`field 1 = dest_id`（无需 `userid`；目标填本机时返回 `msg_id=224` `"连接对象不能是自己"`） |
 | `171` | C→S | `LocalPortMappingRuleListReq` | **已反汇编确认**：查询端口映射规则（`field 1=userid`, `field 2=destid`；任一为空时服务端静默忽略） |
 | `172` | C→S | `LocalMutatePortMappingRuleReq` | **已提取**：增删改端口映射规则（`userid`、`destid`、`CREATE`/`UPDATE`/`DELETE`） |
 | `1` | S→C | `LocalAuthRsp` | **已实测**：内含 `CenterConnStatus`（`field 1`），其中 `field 3` 为本机 `device_id` |
 | `10` / `31` / `89` | S→C | 异步推送帧 | **已反汇编并实测**：`10=LocalWallpaperEvent`、`31=LocalNetSettingNotify`、`89=LocalHttpDnsDomainIpListNotify`，RPC 等待时自动跳过 |
-| `26` | S→C | `LocalCenterMessageNotify` | **已实测**：`1=msg_id`（`84`=设备详情、`174`=`GetDeviceList`、`224`=端口映射连接响应、`249`=错误/`ResultMsg`）, `2=sub_type`, `3=payload`, `4=flag` |
+| `26` | S→C | `LocalCenterMessageNotify` | **已实测**：`1=msg_id`（`84`=设备详情、`175`=`GetDeviceListRes`、`224`=端口映射连接响应、`249`=错误/`ResultMsg`）, `2=sub_type`（`12`=Center 错误信封）, `3=payload`, `4=flag` |
 
 **内部消息与关联符号（`LITE_RUNTIME`，无内嵌 `FileDescriptorProto`）**：
 
@@ -352,12 +356,14 @@ todeskcli/
     ├── target.zig                 # DEVICE 解析与优先级匹配
     ├── output.zig                 # 表格对齐与 --json 序列化
     ├── interrupts.zig             # SIGINT/SIGTERM self-pipe 与 SIGPIPE 忽略
+    ├── tty.zig                    # raw 模式、窗口尺寸与 ~. 脱离转义过滤器
     ├── wire.zig                   # 纯 protobuf wire 编解码（varint / fixed / bytes），无 I/O
     ├── ipc.zig                    # 127.0.0.1:35600 连接、uint32_le 帧收发、心跳与响应复用
     ├── proto/
     │   ├── local.zig              # LocalClientToServer / LocalServerToClient / LocalAuthReq
     │   ├── device.zig             # 设备列表、别名与分组结构
     │   ├── portmap.zig            # 规则列表/变更/连接请求与 PortMappingConnectResult
+    │   ├── terminal.zig           # CmdPacket / CmdPty* 终端信令与流编解码
     │   └── forward.zig            # forward.proto 编解码（M2 中继回退）
     ├── ws.zig                     # RFC 6455 WebSocket 客户端（基于 std.http.Client）
     ├── erizo.zig                  # Engine.IO v3 / Socket.IO v2 与 Licode 事件机
@@ -371,10 +377,11 @@ todeskcli/
     ├── e2e_test.zig               # 进程内 Fake IPC + Fake Erizo + Loopback Peer 端到端测试
     └── cmd/
         ├── status.zig
+        ├── server.zig
         ├── device.zig
         ├── portmap.zig
         ├── proxy.zig
-        ├── terminal.zig           # M3 条件占位
+        ├── terminal.zig           # 远程 PTY 命令入口（参数/设备解析，数据面待 Gate 3）
         └── debug.zig
 ```
 
