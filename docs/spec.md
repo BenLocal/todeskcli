@@ -96,7 +96,8 @@ POSIX 下启动时忽略 `SIGPIPE`，将下游管道关闭暴露为可处理的�
 | `todeskcli portmap up DEVICE RULE_ID [--bind ADDR] [--no-reconnect]` | M2 | 根据已有规则参数启动前台端口映射隧道；收到 `SIGINT`/`SIGTERM` 时清理退出 |
 | `todeskcli portmap DEVICE -L [BIND:]LPORT:HOST:RPORT [-L ...] [--no-reconnect]` | M2 | 不依赖已存规则，直接按 `-L` 列表启动前台端口映射隧道（多条 `-L` 复用同一连接）。`BIND` 默认 `127.0.0.1`；`LPORT=0` 绑定临时端口并在 `stderr` 打印 `Listening on BIND:PORT -> HOST:RPORT` |
 | `todeskcli proxy DEVICE HOST PORT` | M2.5 | 建立单条转发流并将 `stdin`/`stdout` 双向桥接到远端 `HOST:PORT`，供 SSH `ProxyCommand` 使用 |
-| `todeskcli terminal DEVICE` / `todeskcli exec DEVICE [--timeout S] [--json] [--] CMD...` | M3（条件） | 远程交互 PTY / 单次命令执行，仅在通过 Gate 3 后启用（见 §11） |
+| `todeskcli terminal DEVICE [SESSION_ID] [-p PASS\|--password-stdin]` | M3（条件） | 建立远程交互式 CMD/PTY 会话；`DEVICE` 支持账号内设备 ID/别名或外部 9 位设备代码（自动去除空格），支持 `-p` / `--password-stdin` / `TODESKCLI_PASSWORD` / 无回显密码输入与 `~.` 脱离 |
+| `todeskcli exec DEVICE [-p PASS\|--password-stdin] [-t S] [--raw] [-j] [--] CMD...` | M3（条件） | 非交互式执行远端命令并通过 nonce 起止哨兵捕获输出与退出码；`-j`/`--json` 输出 `{"device_id":str,"command":str,"exit_code":N,"output":str}`，退出码透传给进程 |
 | `todeskcli debug ipc-probe` / `todeskcli debug rtc-loopback` | M0.5 / M2 | 内部诊断命令，不构成稳定 CLI 契约 |
 
 SSH `ProxyCommand` 集成示例（M2.5 文档化）：
@@ -132,7 +133,8 @@ Host office-pc
 | `TODESKCLI_IPC_ADDR` | 覆盖本地 `ToDesk_Service` 控制面地址 | `127.0.0.1:35600` |
 | `TODESKCLI_SERVICE_NAME` | 覆盖系统服务名 / label（用于 `server` 命令） | macOS `com.youqu.todesk.service` / Linux `todeskd.service` / Windows `ToDesk_Service` |
 | `TODESKCLI_SERVICE_PLIST` | 覆盖 macOS LaunchDaemon plist 路径 | `/Library/LaunchDaemons/com.youqu.todesk.service.plist` |
-| `TODESKCLI_USER_ID` | 指定数字 `userid`（用于 `device list` / `portmap list`） | 读取 `config.json` 的 `user_id` |
+| `TODESKCLI_USER_ID` | 指定数字 `userid`（用于 `device list` / `portmap list`） | 读取 `config.json` 或自动发现 |
+| `TODESKCLI_PASSWORD` | 被控设备临时密码 / 安全密码（用于 `terminal`） | 交互无回显提示 |
 | `TODESKCLI_USE_PROXY` | 设为 `1`/`true`/`yes`/`on` 时允许 WSS 信令走系统代理 | 忽略代理 |
 | `TODESKCLI_TRANSPORT` | 强制数据面后端：`auto`、`webrtc`、`relay` | `auto` |
 
@@ -193,6 +195,7 @@ Host office-pc
 | 外层字段号 | 方向 | 消息类型 | 实测状态与用途 |
 | --- | --- | --- | --- |
 | `1` | C→S | `LocalAuthReq` | **已实测**：本地客户端握手，`field 1=1, field 2=2` |
+| `2` | C→S | `ConnIdReq` | **已实测**：跨账号/终端取票（`field 1=0x801` 远程 CMD，`field 2=dest_id`），返回 `msg_id=36` 中继与 Licode 票据 |
 | `5` | C→S | `LocalHeartbeat` | **已提取**：本地连接保活心跳 |
 | `124` | C→S | `GetSameAccountDeviceDetailReq` | **已实测**：`field 1 = device_id`，返回 `msg_id=84` 设备详情（无需 `userid`） |
 | `153` | C→S | `LocalGetDeviceListReq` | **已实测确认**：`1:int64=userid, 2:int64=cursor(0), 3:int32=team_id(0), 4:int32=0` |
@@ -201,7 +204,7 @@ Host office-pc
 | `172` | C→S | `LocalMutatePortMappingRuleReq` | **已提取**：增删改端口映射规则（`userid`、`destid`、`CREATE`/`UPDATE`/`DELETE`） |
 | `1` | S→C | `LocalAuthRsp` | **已实测**：内含 `CenterConnStatus`（`field 1`），其中 `field 3` 为本机 `device_id` |
 | `10` / `31` / `89` | S→C | 异步推送帧 | **已反汇编并实测**：`10=LocalWallpaperEvent`、`31=LocalNetSettingNotify`、`89=LocalHttpDnsDomainIpListNotify`，RPC 等待时自动跳过 |
-| `26` | S→C | `LocalCenterMessageNotify` | **已实测**：`1=msg_id`（`84`=设备详情、`175`=`GetDeviceListRes`、`224`=端口映射连接响应、`249`=错误/`ResultMsg`）, `2=sub_type`（`12`=Center 错误信封）, `3=payload`, `4=flag` |
+| `26` | S→C | `LocalCenterMessageNotify` | **已实测**：`1=msg_id`（`36`=通用/CMD 连接票据、`84`=设备详情、`175`=`GetDeviceListRes`、`224`=端口映射连接响应、`249`=错误/`ResultMsg`）, `2=sub_type`（`12`=Center 错误信封）, `3=payload`, `4=flag` |
 
 **内部消息与关联符号（`LITE_RUNTIME`，无内嵌 `FileDescriptorProto`）**：
 
@@ -255,6 +258,7 @@ Host office-pc
 当 Gate P2 实测发现目标被控端强制 QUIC 且拒绝 SCTP 回退，或 `TODESKCLI_TRANSPORT=relay` 时，启用纯 TCP 中继路径：
 
 - 协议基础：`forward.proto` 已在 ToDesk `5.2.4.0` 二进制（偏移 `0x35eaa62`）完整提取出 `FileDescriptorProto`，包含消息 `Forward`、`cer`、`ForwardConnect`、`ForwardMsg`、`DisConn`、`ServerDisConn`、`ForwardFd`、`ForwardBreak`、`ForwardDisConn`、`TunnelChanger`；
+- 线帧格式（实测 `183.x:443` 与 `CTcpTransitClient` 反汇编确认）：5 字节大端头 `uint32_be(1 + body.len) + uint8(msg_type)` 后接 `forward.*` protobuf（`1=Forward, 2=ForwardConnect, 3=ForwardMsg, 4=ForwardDisConn, 5=DisConn, 6=ForwardFd`）；
 - 抽象边界：`transport.zig` 定义统一的 `DataTransport` 接口（建连、发送流帧、接收事件、关闭），`rtc.zig`（WebRTC）与 `relay.zig`（`forward.proto` TCP）作为并列后端接入。`TODESKCLI_TRANSPORT=auto` 时优先尝试 WebRTC，若建连因传输协商失败且存在有效 `server`/`cer`，可回退至 `relay` 后端。
 
 ---
@@ -356,32 +360,35 @@ todeskcli/
     ├── target.zig                 # DEVICE 解析与优先级匹配
     ├── output.zig                 # 表格对齐与 --json 序列化
     ├── interrupts.zig             # SIGINT/SIGTERM self-pipe 与 SIGPIPE 忽略
-    ├── tty.zig                    # raw 模式、窗口尺寸与 ~. 脱离转义过滤器
+    ├── tty.zig                    # raw 模式、无回显密码读取、窗口尺寸与 ~. 脱离转义过滤器
+    ├── crypto_ss.zig              # 纯 Zig SIP004 per-packet xchacha20-ietf-poly1305 AEAD
     ├── wire.zig                   # 纯 protobuf wire 编解码（varint / fixed / bytes），无 I/O
     ├── ipc.zig                    # 127.0.0.1:35600 连接、uint32_le 帧收发、心跳与响应复用
     ├── proto/
     │   ├── local.zig              # LocalClientToServer / LocalServerToClient / LocalAuthReq
     │   ├── device.zig             # 设备列表、别名与分组结构
     │   ├── portmap.zig            # 规则列表/变更/连接请求与 PortMappingConnectResult
-    │   ├── terminal.zig           # CmdPacket / CmdPty* 终端信令与流编解码
+    │   ├── terminal.zig           # AuthRequest/AuthResult/HostToClient/CmdPacket/CmdPty* 编解码
     │   └── forward.zig            # forward.proto 编解码（M2 中继回退）
     ├── ws.zig                     # RFC 6455 WebSocket 客户端（基于 std.http.Client）
     ├── erizo.zig                  # Engine.IO v3 / Socket.IO v2 与 Licode 事件机
     ├── c.h                        # b.addTranslateC 入口（libdatachannel C API）
     ├── rtc.zig                    # libdatachannel 绑定与静态 Hub（由 build_options.webrtc 门控）
-    ├── relay.zig                  # forward.proto TCP 中继客户端
+    ├── relay.zig                  # forward.proto TCP 中继客户端（含 mtype=7/101/102）
+    ├── cmd_session.zig            # ConnIdReq(0x801) 取票 → TCP 中继 → SIP004 鉴权与 CmdPacket 会话
     ├── transport.zig              # DataTransport 统一抽象（webrtc / relay）
     ├── session.zig                # 控制面取票 → 信令/传输建连 → VirtualChannel 握手 → 就绪路由
     ├── tools/
     │   └── portmap.zig            # portmap 多规则监听循环与 proxy stdio 桥接引擎
-    ├── e2e_test.zig               # 进程内 Fake IPC + Fake Erizo + Loopback Peer 端到端测试
+    ├── e2e_test.zig               # 进程内 Fake IPC + 加密 Fake Relay E2E 测试
     └── cmd/
         ├── status.zig
         ├── server.zig
         ├── device.zig
         ├── portmap.zig
         ├── proxy.zig
-        ├── terminal.zig           # 远程 PTY 命令入口（参数/设备解析，数据面待 Gate 3）
+        ├── terminal.zig           # 远程交互式终端（TTY raw + ~. 脱离 + SIP004 加密）
+        ├── exec.zig               # 远程单次命令执行（x 别名，nonce 哨兵 + --json + 退出码透传）
         └── debug.zig
 ```
 
@@ -433,9 +440,12 @@ M3 **不预设必做**，仅在同时满足以下条件时启动：
 
 ### 11.2 若通过 Gate 3 的约束边界
 
-- 复用 `erizo.zig` / `transport.zig` / `session.zig` 底座，仅在 `tools/terminal.zig` 新增 PTY 业务帧；
-- `terminal` 支持 `~.` SSH 风格脱离转义与 `SIGWINCH` 窗口同步，Linux raw 模式严格遵循 §8.3（`std.os.linux.tcgetattr/tcsetattr`）；
-- `exec` 通过随机 nonce 起止标记包裹远端命令并剥离 ANSI 序列，将远端退出码透传为 CLI 退出码，`--json` 输出 `{"exit_code":N,"output":str}`。
+- **远程 CMD 认证与中继会话（已由 ToDesk `5.5.0.0` 实机与反汇编验证）**：
+  - 控制面通过 `LocalClientToServer` `field 2`（`ConnIdReq { 1: 0x801, 2: target_id }`）取票，响应为 `field 26`（`msg_id=36`：`relay_host`, `relay_port`, `cer`），支持外部 9 位设备代码免绑定鉴权；
+  - TCP 中继帧 `uint32_be(1 + body.len) + uint8(msg_type)`：`1=Forward`, `6=ForwardFd`, `2=ForwardConnect`, `7=ForwardBreak`（保活心跳 `ForwardConnect { 1: peer_fd }`）, `101=peer_data`, `102=peer_auth`；
+  - 对端负载采用 **SIP004 per-packet `xchacha20-ietf-poly1305`**：初始主密钥为 `EVP_BytesToKey_MD5(password ++ host_device_id)`（32B），每个密文包前附 32B 随机 `salt` 并通过 `HKDF-SHA1(master_key, salt, "ss-subkey")` 派生 32B 子密钥，以全零 24B nonce 加密；
+  - 认证帧（`mtype=102`，带 4B 大端 `peer_fd` 前缀）：发送 `ClientToHost { 4: AuthRequest }`，接收 `HostToClient { 4: AuthResult }`（密码错误时对端可能回明文 `status=3`；认证成功且 `AuthResult.f12` `session_key` 非空时切换 `EVP_BytesToKey_MD5(session_key)` 并记录 `host_os`/`host_name`/`host_version`）；
+  - 数据帧（`mtype=101`）：承载加密的 `ClientToHost { 27: CmdPacket }` / `HostToClient { 19: TextEvent, 27: CmdPacket }`。`terminal` 支持 `~.` SSH 风格脱离转义与无回显密码提示；`exec`（短别名 `x`）通过随机 hex nonce 哨兵（兼容 Windows `cmd.exe` `^` 转义与 POSIX `printf`）捕获输出与退出码，支持 `-t`/`--timeout`、`--raw` 及 `--json`（`{"device_id","command","exit_code","output"}`）。
 
 ---
 
@@ -470,3 +480,4 @@ M3 **不预设必做**，仅在同时满足以下条件时启动：
 | --- | --- | --- |
 | 2026-11-30 | `5.2.4.0`（Linux） | 建立基线：确认 `127.0.0.1:35600` 帧格式与 `LocalClientToServer` 外层字段 `1/5/153/170/171/172`；确认 `/tmp/todeskipc` 为 Mojo IPC；确认 `libzrtc.so` 为 `libc++` ABI；确认 `forward.proto` 偏移 `0x35eaa62` 与 `EIO=3` Socket.IO |
 | 2026-12-07 | `5.5.0.0`（macOS） | 实测确认 macOS 同样监听 `127.0.0.1:35600`；握手新增第 4 帧空推送 `field 10`；确认 `LocalServerToClient` `field 1`（`LocalAuthRsp`→`CenterConnStatus`→`field 3` 为本机 `device_id`）及 `field 26`（`LocalCenterMessageNotify`: `1=msg_id, 2=sub_type, 3=payload, 4=flag`） |
+| 2026-12-07 | `5.5.0.0` → `5.4.1.0` | 实机验证 `ConnIdReq(0x801)` → TCP 中继 `ForwardConnect` → SIP004 per-packet `xchacha20-ietf-poly1305` `AuthRequest`/`AuthResult`（`mtype=102`, `f12` 128B `session_key` 重置密钥，`status=3` 明文拒绝）；明确 `AuthResult` 字段 `f3=host_name, f4=host_version, f6=host_os` |
