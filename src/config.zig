@@ -203,6 +203,16 @@ fn appendCandidateToDeskDirs(arena: Allocator, env: *const Environ.Map, out: *st
                     try out.append(arena, try std.fs.path.join(arena, &.{ home, ".config", "todesk" }));
                 }
             }
+            if (env.get("XDG_DATA_HOME")) |xdg| {
+                if (std.fs.path.isAbsolute(xdg)) {
+                    try out.append(arena, try std.fs.path.join(arena, &.{ xdg, "todesk" }));
+                }
+            }
+            if (env.get("HOME")) |home| {
+                if (home.len != 0) {
+                    try out.append(arena, try std.fs.path.join(arena, &.{ home, ".local", "share", "todesk" }));
+                }
+            }
         },
     }
 }
@@ -294,6 +304,32 @@ test "save atomic round-trip and insecure permissions check" {
         try f.setPermissions(io, .fromMode(0o644));
         try testing.expectError(error.InsecurePermissions, load(arena, io, cfg_path));
     }
+}
+
+test "discoverToDeskUserId finds Linux data directories" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var env: Environ.Map = .init(arena);
+    try env.put("HOME", home);
+    try tmp.dir.createDirPath(io, ".local/share/todesk");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".local/share/todesk/apps_10001.json", .data = "[]" });
+    try testing.expectEqualStrings("10001", discoverToDeskUserId(arena, io, &env, "") orelse "");
+
+    const xdg_data = try std.fs.path.join(arena, &.{ home, "xdg-data" });
+    try env.put("XDG_DATA_HOME", xdg_data);
+    try tmp.dir.createDirPath(io, "xdg-data/todesk");
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg-data/todesk/apps_20002.json", .data = "[]" });
+    try testing.expectEqualStrings("20002", discoverToDeskUserId(arena, io, &env, "") orelse "");
 }
 
 test "parseDeviceAliasUserId and extractUserIdFromFilename discover numeric user_id safely" {
