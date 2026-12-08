@@ -181,17 +181,19 @@ fn encodePortMappingRule(
 pub fn encodeMutateRuleReq(
     gpa: Allocator,
     action: MutateAction,
+    userid: []const u8,
     dest_id: []const u8,
     rule_id: ?[]const u8,
     name: ?[]const u8,
     proto: Proto,
     spec: ?ForwardSpec,
 ) Allocator.Error![]u8 {
-    const rule_bytes = try encodePortMappingRule(gpa, "", dest_id, rule_id, name, proto, spec);
+    const rule_bytes = try encodePortMappingRule(gpa, userid, dest_id, rule_id, name, proto, spec);
     defer gpa.free(rule_bytes);
 
     var inner: wire.Builder = .init(gpa);
     defer inner.deinit();
+    if (userid.len != 0) try inner.bytes(1, userid);
     try inner.int(2, @backingInt(action));
     try inner.bytes(3, rule_bytes);
     return local.encodeOuterBytes(gpa, local.client_field.mutate_port_mapping_rule, inner.buf.items);
@@ -254,23 +256,75 @@ fn parseRule(arena: Allocator, bytes: []const u8) !?Rule {
     };
 }
 
+pub const Envelope = struct {
+    sub_op: u64 = 0,
+    inner: []const u8,
+};
+
+/// Unwraps `msg_id=224` outer `{ 1: sub_op, 2: inner }` envelope when `field 2` is valid protobuf,
+/// falling back to direct `payload` for bare inner vectors.
+pub fn unwrapEnvelope(payload: []const u8) Envelope {
+    if (!wire.valid(payload)) return .{ .inner = payload };
+    if (wire.uint(payload, 1)) |sub_op| {
+        if (wire.blob(payload, 2)) |inner| {
+            if (wire.valid(inner)) return .{ .sub_op = sub_op, .inner = inner };
+        }
+    }
+    return .{ .inner = payload };
+}
+
+/// Extracts an inner Center error `{ 1: code, 2: message }` from a `msg_id=224` reply or its raw payload.
+pub fn parseInnerError(payload: []const u8) ?local.ErrorResp {
+    const env = unwrapEnvelope(payload);
+    if (env.inner.len == 0 or !wire.valid(env.inner)) return null;
+    const code = wire.uint(env.inner, 1) orelse return null;
+    if (code == 0) return null;
+    const raw_msg = wire.blob(env.inner, 2) orelse "";
+    const msg = if (raw_msg.len != 0 and std.unicode.utf8ValidateSlice(raw_msg)) raw_msg else "";
+    return .{ .code = code, .message = msg };
+}
+
 /// Decodes `center.PortMappingRuleListRes` payload from `LocalCenterMessageNotify.payload`.
 pub fn parseRuleListRes(arena: Allocator, payload: []const u8) ![]const Rule {
-    if (!wire.valid(payload)) return error.InvalidWire;
-    if (wire.uint(payload, 1)) |code| {
+    const env = unwrapEnvelope(payload);
+    if (!wire.valid(env.inner)) return error.InvalidWire;
+    if (wire.uint(env.inner, 1)) |code| {
         if (code != 0) return error.RemoteError;
     }
 
     var list: std.ArrayList(Rule) = .empty;
-    var it: wire.Iterator = .init(payload);
+    var it: wire.Iterator = .init(env.inner);
     while (it.next() catch return error.InvalidWire) |f| {
-        if ((f.number == 5 or f.number == 4) and f.value == .bytes and wire.valid(f.value.bytes)) {
+        if (f.number == 5 and f.value == .bytes and wire.valid(f.value.bytes)) {
             if (try parseRule(arena, f.value.bytes)) |r| {
                 try list.append(arena, r);
             }
         }
     }
     return list.items;
+}
+
+/// Decodes `PortMappingMutateRule` Center reply and returns created/updated `rule_id` if present.
+pub fn parseMutateRuleRes(arena: Allocator, payload: []const u8) ![]const u8 {
+    const env = unwrapEnvelope(payload);
+    if (!wire.valid(env.inner)) return error.InvalidWire;
+    if (wire.uint(env.inner, 1)) |code| {
+        if (code != 0) return error.RemoteError;
+    }
+
+    var it: wire.Iterator = .init(env.inner);
+    while (it.next() catch return error.InvalidWire) |f| {
+        if (f.value != .bytes) continue;
+        if ((f.number == 3 or f.number == 4 or f.number == 5) and wire.valid(f.value.bytes)) {
+            if (wire.blob(f.value.bytes, 1)) |rid| {
+                if (rid.len != 0 and std.unicode.utf8ValidateSlice(rid)) return arena.dupe(u8, rid);
+            }
+        }
+        if ((f.number == 1 or f.number == 3) and f.value.bytes.len != 0 and std.unicode.utf8ValidateSlice(f.value.bytes)) {
+            return arena.dupe(u8, f.value.bytes);
+        }
+    }
+    return "";
 }
 
 fn parseLicodeConfig(arena: Allocator, bytes: []const u8) !LicodeConfig {
@@ -299,9 +353,11 @@ fn parseLicodeConfig(arena: Allocator, bytes: []const u8) !LicodeConfig {
 
 /// Decodes `center.PortMappingConnectResult` payload.
 pub fn parseConnectResult(arena: Allocator, payload: []const u8) !ConnectResult {
-    if (!wire.valid(payload)) return error.InvalidWire;
+    const env = unwrapEnvelope(payload);
+    if (!wire.valid(env.inner)) return error.InvalidWire;
+    if (parseInnerError(payload) != null) return error.RemoteError;
     var out: ConnectResult = .{};
-    var it: wire.Iterator = .init(payload);
+    var it: wire.Iterator = .init(env.inner);
     while (it.next() catch return error.InvalidWire) |f| {
         switch (f.number) {
             1 => if (f.value == .bytes) {
@@ -369,6 +425,7 @@ test "portmap control request encoders produce expected outer fields" {
     const r2 = try encodeMutateRuleReq(
         testing.allocator,
         .create,
+        "USER1",
         "DEV1",
         null,
         "ssh",
@@ -377,6 +434,10 @@ test "portmap control request encoders produce expected outer fields" {
     );
     defer testing.allocator.free(r2);
     try testing.expect(wire.hasField(r2, &.{172}));
+    const mutate_inner = wire.blob(r2, local.client_field.mutate_port_mapping_rule).?;
+    try testing.expectEqualStrings("USER1", wire.blob(mutate_inner, 1).?);
+    const rule_blob = wire.blob(mutate_inner, 3).?;
+    try testing.expectEqualStrings("USER1", wire.blob(rule_blob, 2).?);
 
     const r3 = try encodeConnectReq(testing.allocator, "DEV1");
     defer testing.allocator.free(r3);
@@ -443,4 +504,49 @@ test "parseRuleListRes and parseConnectResult decode verified binary fields" {
     try testing.expectEqualStrings("fp-abc", lc.fingerprint);
     try testing.expectEqualStrings("room-1", lc.room);
     try testing.expectEqual(@as(u64, 1), lc.flags);
+
+    // 3. Live msg_id=224 sub_op envelopes: 20041 rule list + 20 same-account error + 20 connect ticket
+    var live_list_inner: wire.Builder = .init(testing.allocator);
+    defer live_list_inner.deinit();
+    try live_list_inner.bytes(3, "10001");
+    try live_list_inner.bytes(4, "123456789");
+
+    var live_list_env: wire.Builder = .init(testing.allocator);
+    defer live_list_env.deinit();
+    try live_list_env.int(1, 20041);
+    try live_list_env.bytes(2, live_list_inner.buf.items);
+
+    const empty_rules = try parseRuleListRes(arena, live_list_env.buf.items);
+    try testing.expectEqual(@as(usize, 0), empty_rules.len);
+
+    var wrapped_list_env: wire.Builder = .init(testing.allocator);
+    defer wrapped_list_env.deinit();
+    try wrapped_list_env.int(1, 20041);
+    try wrapped_list_env.bytes(2, list_res.buf.items);
+    const unwrapped_rules = try parseRuleListRes(arena, wrapped_list_env.buf.items);
+    try testing.expectEqual(@as(usize, 1), unwrapped_rules.len);
+    try testing.expectEqualStrings("rule-99", unwrapped_rules[0].rule_id);
+
+    var err_inner: wire.Builder = .init(testing.allocator);
+    defer err_inner.deinit();
+    try err_inner.int(1, 30043);
+    try err_inner.bytes(2, "请登录被控相同账号后连接");
+    try err_inner.int(3, 20);
+    var err_env: wire.Builder = .init(testing.allocator);
+    defer err_env.deinit();
+    try err_env.int(1, 20);
+    try err_env.bytes(2, err_inner.buf.items);
+
+    const inner_err = parseInnerError(err_env.buf.items) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 30043), inner_err.code);
+    try testing.expectEqualStrings("请登录被控相同账号后连接", inner_err.message);
+    try testing.expectError(error.RemoteError, parseConnectResult(arena, err_env.buf.items));
+
+    var conn_env: wire.Builder = .init(testing.allocator);
+    defer conn_env.deinit();
+    try conn_env.int(1, 20);
+    try conn_env.bytes(2, conn_res.buf.items);
+    const parsed_env = try parseConnectResult(arena, conn_env.buf.items);
+    try testing.expectEqualStrings("61.241.139.21", parsed_env.server);
+    try testing.expectEqualStrings("cer-blob", parsed_env.cer);
 }

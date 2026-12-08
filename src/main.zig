@@ -155,7 +155,9 @@ test {
     _ = @import("tty.zig");
     _ = @import("crypto_ss.zig");
     _ = @import("relay.zig");
+    _ = @import("transport.zig");
     _ = @import("cmd_session.zig");
+    _ = @import("tools/portmap.zig");
     _ = @import("ws.zig");
     _ = @import("erizo.zig");
     _ = @import("cmd/status.zig");
