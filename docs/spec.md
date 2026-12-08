@@ -15,7 +15,7 @@
 - 查询服务与账号登录状态（`status`）、账号下设备列表（`device list`）；
 - 查询、增删改端口映射规则（`portmap list` / `add` / `rm`）；
 - 建立并保活端口映射隧道（`portmap up` / `portmap -L`）与 stdio 透传（`proxy`，供 SSH `ProxyCommand` 使用）；
-- 条件扩展远程交互终端与单次命令执行（`terminal` / `exec`，见 §11）。
+- 通过远程终端交互、执行单次命令和向 Windows 设备传输文件（`terminal` / `exec` / `file`，见 §11）。
 
 ### 1.2 路线演进（M0 → M0.5 决策记录）
 
@@ -98,6 +98,7 @@ POSIX 下启动时忽略 `SIGPIPE`，将下游管道关闭暴露为可处理的�
 | `todeskcli proxy DEVICE HOST PORT` | M2.5 | 建立单条转发流并将 `stdin`/`stdout` 双向桥接到远端 `HOST:PORT`，供 SSH `ProxyCommand` 使用 |
 | `todeskcli terminal DEVICE [SESSION_ID] [-p PASS\|--password-stdin]` | M3（条件） | 建立远程交互式 CMD/PTY 会话；`DEVICE` 支持账号内设备 ID/别名或外部 9 位设备代码（自动去除空格），支持 `-p` / `--password-stdin` / `TODESKCLI_PASSWORD` / 无回显密码输入与 `~.` 脱离 |
 | `todeskcli exec DEVICE [-p PASS\|--password-stdin] [-t S] [--raw] [-j] [--] CMD...` | M3（条件） | 非交互式执行远端命令并通过 nonce 起止哨兵捕获输出与退出码；`-j`/`--json` 输出 `{"device_id":str,"command":str,"exit_code":N,"output":str}`，退出码透传给进程 |
+| `todeskcli file upload DEVICE LOCAL_PATH REMOTE_PATH [OPTIONS]` / `todeskcli file download DEVICE REMOTE_PATH LOCAL_PATH [OPTIONS]` | M3 | 通过 Windows 远程终端传输单个文件。成功时在 stdout 输出传输字节数，目标已存在时失败。 |
 | `todeskcli debug ipc-probe` / `todeskcli debug rtc-loopback` | M0.5 / M2 | 内部诊断命令，不构成稳定 CLI 契约 |
 
 SSH `ProxyCommand` 集成示例（M2.5 文档化）：
@@ -389,6 +390,7 @@ todeskcli/
         ├── proxy.zig
         ├── terminal.zig           # 远程交互式终端（TTY raw + ~. 脱离 + SIP004 加密）
         ├── exec.zig               # 远程单次命令执行（x 别名，nonce 哨兵 + --json + 退出码透传）
+        ├── file.zig               # 通过远程终端上传和下载单个文件
         └── debug.zig
 ```
 
@@ -427,7 +429,7 @@ todeskcli/
 
 ---
 
-## 11. 条件扩展：远程终端（`terminal` / `exec`，M3）
+## 11. 远程终端（`terminal` / `exec` / `file`，M3）
 
 ### 11.1 准入门禁（Gate 3）
 
@@ -446,6 +448,13 @@ M3 **不预设必做**，仅在同时满足以下条件时启动：
   - 对端负载采用 **SIP004 per-packet `xchacha20-ietf-poly1305`**：初始主密钥为 `EVP_BytesToKey_MD5(password ++ host_device_id)`（32B），每个密文包前附 32B 随机 `salt` 并通过 `HKDF-SHA1(master_key, salt, "ss-subkey")` 派生 32B 子密钥，以全零 24B nonce 加密；
   - CMD 认证请求（`mtype=102`）使用 `ForwardFd` 分配给本端的连接 ID。4 字节帧前缀按大端写入该 ID，`ClientToHost { 4: AuthRequest }` 的内层字段 `1` 填写该 ID 字节交换后的整数。对端返回 `HostToClient { 4: AuthResult }`，密码错误时可能回明文 `status=3`。认证成功且 `AuthResult.f12` 的 `session_key` 非空时，双方使用 `EVP_BytesToKey_MD5(session_key)` 派生后续通信密钥。
   - 数据帧（`mtype=101`）：默认不带 `4B peer_fd` 前缀（匹配 `CCMDClientConnection::processOutgoingMessage`；解码端兼容可选 `4B` 前缀），承载加密的 `ClientToHost { 27: CmdPacket }` / `HostToClient { 19: TextEvent, 27: CmdPacket }`。发送 `packet_type=0` 文本帧时按 proto3 规范省略默认值字段 `1`。`terminal` 在 `support_raw_terminal=true` 时进入 TTY raw 模式；在 `support_raw_terminal=false` 的经典 CMD 会话下保持规范行缓冲与本地回显，并支持 `~.` / `~?` / `~~` 行内脱离；`exec`（短别名 `x`）通过随机 hex nonce 哨兵（兼容 Windows `cmd.exe` `^` 转义与 POSIX `printf`）捕获输出与退出码，支持 `-t`/`--timeout`、`--raw` 及 `--json`（`{"device_id","command","exit_code","output"}`）。
+
+### 11.3 文件传输（`file`）
+
+- `file` 复用加密的 CMD 会话及 `exec` 的设备解析和密码选项。被控端须支持 ToDesk 终端并提供 Windows PowerShell。远程路径使用 UTF-8，最长 2048 字节。
+- 上传每块最多 3 KiB，通过 PowerShell 命令参数发送，收到写入确认后再发下一块。下载按块接收数据，收到结束标记并核对字节数后才发布文件。
+- 两个方向都先写临时文件。发布时如果目标已存在，命令报错。上传意外断开时，目标目录可能留有 `.todeskcli-*.part`。
+- `-t` 或 `--timeout` 指定认证成功后的传输时限，默认 300 秒。
 
 ---
 

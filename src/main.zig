@@ -17,6 +17,7 @@ const cmd_portmap = @import("cmd/portmap.zig");
 const cmd_proxy = @import("cmd/proxy.zig");
 const cmd_terminal = @import("cmd/terminal.zig");
 const cmd_exec = @import("cmd/exec.zig");
+const cmd_file = @import("cmd/file.zig");
 const cmd_debug = @import("cmd/debug.zig");
 
 pub const std_options: std.Options = .{ .log_level = .debug, .logFn = logFn };
@@ -47,6 +48,8 @@ const usage_text =
     \\  terminal DEVICE [SESSION_ID] [-p PASS|--password-stdin] [-l|--list] [-k|--kill ID] [-e CHAR|none] [--shell TYPE]
     \\                                          Open remote interactive PTY shell (supports 9-digit code + password)
     \\  exec DEVICE [OPTIONS] [--] COMMAND...   Run a non-interactive remote command and return output/exit code
+    \\  file <upload|download> DEVICE SOURCE DEST [OPTIONS]
+    \\                                          Transfer a file to or from a Windows device
     \\  debug ipc-probe [--frames N] [--get-devices] [--user USER_ID] [--connect DEST_ID] [--send FIELD:HEX] [--show-values]
     \\                                          Inspect 127.0.0.1:35600 wire framing (Gate P1/P2)
     \\
@@ -129,6 +132,8 @@ pub fn run(app: *App, all_args: []const [:0]const u8) Exit {
         cmd_terminal.run(app, rest)
     else if (eql(cmd, "exec") or eql(cmd, "x"))
         cmd_exec.run(app, rest)
+    else if (eql(cmd, "file"))
+        cmd_file.run(app, rest)
     else if (eql(cmd, "debug"))
         cmd_debug.run(app, rest)
     else

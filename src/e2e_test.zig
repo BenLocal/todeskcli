@@ -497,9 +497,15 @@ const FakePeerOpts = struct {
     target_id: []const u8,
     expected_pass: []const u8,
     session_key: []const u8 = "rekey-e2e-secret",
-    mode: enum { terminal_greet, exec_echo } = .terminal_greet,
+    mode: enum { terminal_greet, exec_echo, file_transfer } = .terminal_greet,
     exec_output: []const u8 = "fake-user",
     exec_exit_code: i32 = 0,
+    file_steps: []const FakeFileStep = &.{},
+};
+
+const FakeFileStep = struct {
+    command_parts: []const []const u8,
+    replies: []const []const u8 = &.{"OK"},
 };
 
 fn sendPrefixedRelayFrame(conn: net.Stream, io: Io, gpa: Allocator, msg_type: relay.MsgType, peer_fd: u32, payload: []const u8) !void {
@@ -561,7 +567,7 @@ fn serveEncryptedPeerOnce(ts: *relay.TestServer, io: Io, gpa: Allocator, opts: F
         return;
     }
 
-    const ok_plain = try proto_term.encodeTestHostAuthResult(gpa, .ok, 2, "fake-linux", "5.5.0.0", opts.session_key);
+    const ok_plain = try proto_term.encodeTestHostAuthResult(gpa, .ok, if (opts.mode == .file_transfer) 1 else 2, "fake-linux", "5.5.0.0", opts.session_key);
     defer gpa.free(ok_plain);
     const ok_enc = try crypto_ss.encryptPacket(gpa, io, master_key, ok_plain);
     defer gpa.free(ok_enc);
@@ -611,6 +617,40 @@ fn serveEncryptedPeerOnce(ts: *relay.TestServer, io: Io, gpa: Allocator, opts: F
                 defer gpa.free(reply_enc);
                 try sendPrefixedRelayFrame(conn, io, gpa, .peer_data, 1, reply_enc);
                 break;
+            }
+        },
+        .file_transfer => {
+            for (opts.file_steps) |step| {
+                const frame = try relay.TestServer.readFrame(gpa, conn, io);
+                defer frame.deinit(gpa);
+                try testing.expectEqual(relay.MsgType.peer_data, frame.msg_type);
+                const pt = try crypto_ss.decryptPacket(gpa, sess_key, frame.body);
+                defer gpa.free(pt);
+                const packet = wire.blob(pt, proto_term.peer_field.c2h_cmd_event) orelse return error.ProtocolError;
+                const cmd = wire.blob(packet, 2) orelse return error.ProtocolError;
+                for (step.command_parts) |part| {
+                    try testing.expect(std.mem.indexOf(u8, cmd, part) != null);
+                }
+                if (step.replies.len == 0) continue;
+
+                const split_tag = "$tag='__TDF_'+'";
+                const start = (std.mem.indexOf(u8, cmd, split_tag) orelse return error.ProtocolError) + split_tag.len;
+                const end = std.mem.indexOfScalarPos(u8, cmd, start, '\'') orelse return error.ProtocolError;
+                var reply: Io.Writer.Allocating = .init(gpa);
+                defer reply.deinit();
+                try reply.writer.print("C:\\>{s}", .{cmd});
+                for (step.replies) |record| {
+                    try reply.writer.print("__TDF_{s}{s}\r\n", .{ cmd[start..end], record });
+                }
+                const output = reply.written();
+                const split = cmd.len + "C:\\>__T".len;
+                for ([_][]const u8{ output[0..split], output[split..] }) |fragment| {
+                    const plain = try proto_term.encodeTestHostCmdText(gpa, fragment);
+                    defer gpa.free(plain);
+                    const enc = try crypto_ss.encryptPacket(gpa, io, sess_key, plain);
+                    defer gpa.free(enc);
+                    try sendPrefixedRelayFrame(conn, io, gpa, .peer_data, 1, enc);
+                }
             }
         },
     }
@@ -906,6 +946,126 @@ test "E2E: exec executes remote commands via encrypted relay, formats JSON, and 
 
         try testing.expectEqual(Exit.remote, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "invalid password") != null);
+    }
+}
+
+test "E2E: file transfers binary chunks and keeps incomplete or existing destinations safe" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fmt.allocPrintSentinel(arena, "{s}/sample.bin", .{dir}, 0);
+    const partial = try std.fmt.allocPrintSentinel(arena, "{s}/partial.bin", .{dir}, 0);
+    const remote = "C:\\ToDesk files\\汉字 & %!.bin";
+    const encoder = std.base64.standard.Encoder;
+    var path_buf: [encoder.calcSize(remote.len)]u8 = undefined;
+    const encoded_path = encoder.encode(&path_buf, remote);
+
+    var data: [3075]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @truncate(i);
+    var first_buf: [encoder.calcSize(3072)]u8 = undefined;
+    const first = encoder.encode(&first_buf, data[0..3072]);
+    var last_buf: [encoder.calcSize(3)]u8 = undefined;
+    const last = encoder.encode(&last_buf, data[3072..]);
+    const first_record = try std.fmt.allocPrint(arena, "DATA:{s}", .{first});
+    const last_record = try std.fmt.allocPrint(arena, "DATA:{s}", .{last});
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample.bin", .data = &data });
+
+    const options = [_][:0]const u8{ "-p", "secret-pass", "-t", "5" };
+    const upload = [_][:0]const u8{ "file", "upload", "234567890", path, remote } ++ options;
+    const download = [_][:0]const u8{ "file", "download", "234567890", remote, path } ++ options;
+    const download_partial = [_][:0]const u8{ "file", "download", "234567890", remote, partial } ++ options;
+
+    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    var addr_buf: [64]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+
+    for ([_]struct {
+        args: []const [:0]const u8,
+        steps: []const FakeFileStep,
+        exit: Exit,
+        stdout: []const u8 = "",
+        err_substring: []const u8 = "",
+        remove_local_before: bool = false,
+    }{
+        .{
+            .args = &upload,
+            .steps = &.{
+                .{ .command_parts = &.{ encoded_path, "'CreateNew'" } },
+                .{ .command_parts = &.{ first, "$f.Length -ne 0" } },
+                .{ .command_parts = &.{ last, "$f.Length -ne 3072" } },
+                .{ .command_parts = &.{ "Length -ne 3075", "[IO.File]::Move($tmp,$p)" } },
+            },
+            .exit = .ok,
+            .stdout = "Uploaded 3075 bytes\n",
+        },
+        .{
+            .args = &upload,
+            .steps = &.{.{ .command_parts = &.{encoded_path}, .replies = &.{"EXISTS"} }},
+            .exit = .remote,
+            .err_substring = "remote destination already exists",
+        },
+        .{
+            .args = &upload,
+            .steps = &.{
+                .{ .command_parts = &.{"'CreateNew'"} },
+                .{ .command_parts = &.{first}, .replies = &.{"ERROR"} },
+                .{ .command_parts = &.{"[IO.File]::Delete($tmp)"}, .replies = &.{} },
+            },
+            .exit = .remote,
+            .err_substring = "Windows could not read or write the remote file",
+        },
+        .{
+            .args = &download,
+            .steps = &.{.{ .command_parts = &.{ encoded_path, "[IO.File]::OpenRead($p)" }, .replies = &.{ "DATA:eA==", "DONE:1" } }},
+            .exit = .other,
+            .err_substring = "local destination already exists",
+        },
+        .{
+            .args = &download_partial,
+            .steps = &.{.{ .command_parts = &.{encoded_path}, .replies = &.{first_record} }},
+            .exit = .remote,
+            .err_substring = "closed before the transfer completed",
+        },
+        .{
+            .args = &download,
+            .steps = &.{.{ .command_parts = &.{encoded_path}, .replies = &.{ first_record, last_record, "DONE:3075" } }},
+            .exit = .ok,
+            .stdout = "Downloaded 3075 bytes\n",
+            .remove_local_before = true,
+        },
+    }) |scenario| {
+        if (scenario.remove_local_before) try tmp.dir.deleteFile(io, "sample.bin");
+        var relay_srv = try relay.TestServer.init(io);
+        defer relay_srv.deinit(io);
+        var relay_task = try io.concurrent(serveEncryptedPeerOnce, .{ &relay_srv, io, gpa, FakePeerOpts{
+            .target_id = "234567890",
+            .expected_pass = "secret-pass",
+            .mode = .file_transfer,
+            .file_steps = scenario.steps,
+        } });
+        defer relay_task.cancel(io) catch {};
+        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, gpa, .signed_in, relay_srv.port(), 1 });
+        defer server_task.cancel(io) catch {};
+
+        const res = try invokeCli(io, gpa, addr, scenario.args);
+        defer res.deinit(gpa);
+        try server_task.await(io);
+        try relay_task.await(io);
+        try testing.expectEqual(scenario.exit, res.exit);
+        try testing.expectEqualStrings(scenario.stdout, res.stdout);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, scenario.err_substring) != null);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "secret-pass") == null);
+
+        const actual = try tmp.dir.readFileAlloc(io, "sample.bin", gpa, .limited(data.len + 1));
+        defer gpa.free(actual);
+        try testing.expectEqualSlices(u8, &data, actual);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "partial.bin", .{}));
     }
 }
 
