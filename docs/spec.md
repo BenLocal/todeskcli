@@ -201,10 +201,10 @@ Host office-pc
 | `153` | C→S | `LocalGetDeviceListReq` | **已实测确认**：`1:int64=userid, 2:int64=cursor(0), 3:int32=team_id(0), 4:int32=0` |
 | `170` | C→S | `LocalPortMappingConnectReq` | **已实测**：`field 1 = dest_id`（无需 `userid`；目标填本机时返回 `msg_id=224` `"连接对象不能是自己"`） |
 | `171` | C→S | `LocalPortMappingRuleListReq` | **已反汇编确认**：查询端口映射规则（`field 1=userid`, `field 2=destid`；任一为空时服务端静默忽略） |
-| `172` | C→S | `LocalMutatePortMappingRuleReq` | **已提取**：增删改端口映射规则（`userid`、`destid`、`CREATE`/`UPDATE`/`DELETE`） |
+| `172` | C→S | `LocalMutatePortMappingRuleReq` | **已实测**：增删改端口映射规则（外层 `1:userid, 2:action(CREATE=1/UPDATE=2/DELETE=3), 3:PortMappingRule{2:userid, ...}`） |
 | `1` | S→C | `LocalAuthRsp` | **已实测**：内含 `CenterConnStatus`（`field 1`），其中 `field 3` 为本机 `device_id` |
 | `10` / `31` / `89` | S→C | 异步推送帧 | **已反汇编并实测**：`10=LocalWallpaperEvent`、`31=LocalNetSettingNotify`、`89=LocalHttpDnsDomainIpListNotify`，RPC 等待时自动跳过 |
-| `26` | S→C | `LocalCenterMessageNotify` | **已实测**：`1=msg_id`（`36`=通用/CMD 连接票据、`84`=设备详情、`175`=`GetDeviceListRes`、`224`=端口映射连接响应、`249`=错误/`ResultMsg`）, `2=sub_type`（`12`=Center 错误信封）, `3=payload`, `4=flag` |
+| `26` | S→C | `LocalCenterMessageNotify` | **已实测**：`1=msg_id`（`36`=通用/CMD 连接票据、`84`=设备详情、`175`=`GetDeviceListRes`、`224`=端口映射子信封 `{1:sub_op, 2:inner}`、`249`=错误/`ResultMsg`）, `2=sub_type`（`12`=Center 错误信封）, `3=payload`, `4=flag` |
 
 **内部消息与关联符号（`LITE_RUNTIME`，无内嵌 `FileDescriptorProto`）**：
 
@@ -259,7 +259,7 @@ Host office-pc
 
 - 协议基础：`forward.proto` 已在 ToDesk `5.2.4.0` 二进制（偏移 `0x35eaa62`）完整提取出 `FileDescriptorProto`，包含消息 `Forward`、`cer`、`ForwardConnect`、`ForwardMsg`、`DisConn`、`ServerDisConn`、`ForwardFd`、`ForwardBreak`、`ForwardDisConn`、`TunnelChanger`；
 - 线帧格式（实测 `183.x:443` 与 `CTcpTransitClient` 反汇编确认）：5 字节大端头 `uint32_be(1 + body.len) + uint8(msg_type)` 后接 `forward.*` protobuf（`1=Forward, 2=ForwardConnect, 3=ForwardMsg, 4=ForwardDisConn, 5=DisConn, 6=ForwardFd`）；
-- 抽象边界：`transport.zig` 定义统一的 `DataTransport` 接口（建连、发送流帧、接收事件、关闭），`rtc.zig`（WebRTC）与 `relay.zig`（`forward.proto` TCP）作为并列后端接入。`TODESKCLI_TRANSPORT=auto` 时优先尝试 WebRTC，若建连因传输协商失败且存在有效 `server`/`cer`，可回退至 `relay` 后端。
+- **抽象边界**：`transport.zig` 封装 `RelayTransport`（`forward.proto` TCP 中继 + 多路帧 `[u8:op][u32_be:stream_id][bytes:payload]`）及 `Backend` 选择（`auto` / `webrtc` / `relay`）；`tools/portmap.zig` 基于该抽象实现 `portmap up` / `portmap -L` 与 `proxy` stdio 桥接（已在 Loopback E2E 验证，同账号真机 VirtualChannel 字节布局仍在 Q4 追踪）。当 `-Dwebrtc=true` 接入 `rtc.zig` 时，`TODESKCLI_TRANSPORT=auto` 优先尝试 WebRTC 并在不可用时回退 `relay`。
 
 ---
 
@@ -379,7 +379,7 @@ todeskcli/
     ├── transport.zig              # DataTransport 统一抽象（webrtc / relay）
     ├── session.zig                # 控制面取票 → 信令/传输建连 → VirtualChannel 握手 → 就绪路由
     ├── tools/
-    │   └── portmap.zig            # portmap 多规则监听循环与 proxy stdio 桥接引擎
+    │   └── portmap.zig            # portmap 多规则监听循环、退避重连与 proxy stdio 桥接引擎
     ├── e2e_test.zig               # 进程内 Fake IPC + 加密 Fake Relay E2E 测试
     └── cmd/
         ├── status.zig
@@ -422,7 +422,7 @@ todeskcli/
   - WebSocket 帧掩码/分片/控制帧、Erizo `EIO=3` ping/pong 与事件解析、`wire.zig` 畸形输入防御（截断 varint、超长 length-delimited、越界嵌套）。
 - **进程内 Loopback E2E（`src/e2e_test.zig`）**：
   - M1：启动进程内 Fake `ToDesk_Service` TCP 服务端，端到端测试 `status`、`device list`、`portmap list/add/rm` 与 `10027` 未登录退出码 `3`；
-  - M2：在进程内串联 Fake `ToDesk_Service` + Fake Erizo `EIO=3` WS 服务端 + 第二个 `libdatachannel` Peer（及 Fake `forward.proto` Relay）+ 本地 TCP echo server，完整测试 `portmap` 多流并发、断线退避重连与 `proxy` stdio EOF 收尾。
+  - M2：在进程内串联 Fake `ToDesk_Service` + Fake `forward.proto` Relay + 本地 TCP echo server（及 `portmap list/add/rm`、`msg_id=224` `30043` 错误与缺失 `RULE_ID` 用例），完整测试 `portmap -L` 流转发与 `proxy` stdio EOF 收尾（见 `src/e2e_test.zig`）。
 - **真机验收**：各里程碑真机验证步骤见 §12，仅在人工/本机有已登录 `ToDesk_Service` 时执行。
 
 ---
@@ -445,7 +445,7 @@ M3 **不预设必做**，仅在同时满足以下条件时启动：
   - TCP 中继帧 `uint32_be(1 + body.len) + uint8(msg_type)`：`1=Forward`, `6=ForwardFd`, `2=ForwardConnect`, `7=ForwardBreak`（保活心跳 `ForwardConnect { 1: peer_fd }`）, `101=peer_data`, `102=peer_auth`；
   - 对端负载采用 **SIP004 per-packet `xchacha20-ietf-poly1305`**：初始主密钥为 `EVP_BytesToKey_MD5(password ++ host_device_id)`（32B），每个密文包前附 32B 随机 `salt` 并通过 `HKDF-SHA1(master_key, salt, "ss-subkey")` 派生 32B 子密钥，以全零 24B nonce 加密；
   - 认证帧（`mtype=102`，带 4B 大端 `peer_fd` 前缀）：发送 `ClientToHost { 4: AuthRequest }`，接收 `HostToClient { 4: AuthResult }`（密码错误时对端可能回明文 `status=3`；认证成功且 `AuthResult.f12` `session_key` 非空时切换 `EVP_BytesToKey_MD5(session_key)` 并记录 `host_os`/`host_name`/`host_version`）；
-  - 数据帧（`mtype=101`）：承载加密的 `ClientToHost { 27: CmdPacket }` / `HostToClient { 19: TextEvent, 27: CmdPacket }`。`terminal` 支持 `~.` SSH 风格脱离转义与无回显密码提示；`exec`（短别名 `x`）通过随机 hex nonce 哨兵（兼容 Windows `cmd.exe` `^` 转义与 POSIX `printf`）捕获输出与退出码，支持 `-t`/`--timeout`、`--raw` 及 `--json`（`{"device_id","command","exit_code","output"}`）。
+  - 数据帧（`mtype=101`）：默认不带 `4B peer_fd` 前缀（匹配 `CCMDClientConnection::processOutgoingMessage`；解码端兼容可选 `4B` 前缀），承载加密的 `ClientToHost { 27: CmdPacket }` / `HostToClient { 19: TextEvent, 27: CmdPacket }`。发送 `packet_type=0` 文本帧时按 proto3 规范省略默认值字段 `1`。`terminal` 在 `support_raw_terminal=true` 时进入 TTY raw 模式；在 `support_raw_terminal=false` 的经典 CMD 会话下保持规范行缓冲与本地回显，并支持 `~.` / `~?` / `~~` 行内脱离；`exec`（短别名 `x`）通过随机 hex nonce 哨兵（兼容 Windows `cmd.exe` `^` 转义与 POSIX `printf`）捕获输出与退出码，支持 `-t`/`--timeout`、`--raw` 及 `--json`（`{"device_id","command","exit_code","output"}`）。
 
 ---
 
@@ -481,3 +481,4 @@ M3 **不预设必做**，仅在同时满足以下条件时启动：
 | 2026-11-30 | `5.2.4.0`（Linux） | 建立基线：确认 `127.0.0.1:35600` 帧格式与 `LocalClientToServer` 外层字段 `1/5/153/170/171/172`；确认 `/tmp/todeskipc` 为 Mojo IPC；确认 `libzrtc.so` 为 `libc++` ABI；确认 `forward.proto` 偏移 `0x35eaa62` 与 `EIO=3` Socket.IO |
 | 2026-12-07 | `5.5.0.0`（macOS） | 实测确认 macOS 同样监听 `127.0.0.1:35600`；握手新增第 4 帧空推送 `field 10`；确认 `LocalServerToClient` `field 1`（`LocalAuthRsp`→`CenterConnStatus`→`field 3` 为本机 `device_id`）及 `field 26`（`LocalCenterMessageNotify`: `1=msg_id, 2=sub_type, 3=payload, 4=flag`） |
 | 2026-12-07 | `5.5.0.0` → `5.4.1.0` | 实机验证 `ConnIdReq(0x801)` → TCP 中继 `ForwardConnect` → SIP004 per-packet `xchacha20-ietf-poly1305` `AuthRequest`/`AuthResult`（`mtype=102`, `f12` 128B `session_key` 重置密钥，`status=3` 明文拒绝）；明确 `AuthResult` 字段 `f3=host_name, f4=host_version, f6=host_os` |
+| 2026-12-08 | `5.5.0.0`（macOS） | 实测确认 `msg_id=224` 使用子信封 `{ 1: sub_op, 2: inner }`（`20`=连接票据或 Center 错误如 `30043` 同账号限制、`50001` 限流；`20041`=`PortMappingRuleListRes` 仅读 `field 5` 规则；`20042`=规则变更结果）及 `field 172` 须携带 `userid`；确认 `mtype=101` 默认无 `4B` 前缀且 `CmdPacket` proto3 默认 `packet_type=0` 省略 |
