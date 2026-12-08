@@ -16,17 +16,21 @@ const App = app_mod.App;
 const Exit = app_mod.Exit;
 const wire = @import("wire.zig");
 const relay = @import("relay.zig");
+const transport = @import("transport.zig");
 const crypto_ss = @import("crypto_ss.zig");
 const local = @import("proto/local.zig");
 const forward = @import("proto/forward.zig");
 const proto_device = @import("proto/device.zig");
+const proto_portmap = @import("proto/portmap.zig");
 const proto_term = @import("proto/terminal.zig");
 const cmd_status = @import("cmd/status.zig");
 const cmd_exec = @import("cmd/exec.zig");
+const tools_portmap = @import("tools/portmap.zig");
 
 const Mode = enum {
     not_signed_in,
     signed_in,
+    portmap_same_account_err,
 };
 
 fn writeTcpFrame(stream: net.Stream, io: Io, payload: []const u8) !void {
@@ -112,62 +116,182 @@ fn fakeServiceWithRelay(srv: *net.Server, io: Io, gpa: Allocator, mode: Mode, re
         defer gpa.free(hs4);
         try writeTcpFrame(conn, io, hs4);
 
-        // 3. Handle next request
-        const req = readTcpFrame(gpa, conn, io) catch |err| switch (err) {
-            error.EndOfStream => continue,
-            else => return err,
-        };
-        defer gpa.free(req);
+        // 3. Handle sequential requests on this persistent connection until EOF.
+        while (true) {
+            const req = readTcpFrame(gpa, conn, io) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            defer gpa.free(req);
 
-        if (wire.hasField(req, &.{local.client_field.port_mapping_connect})) {
-            switch (mode) {
-                .not_signed_in => try sendNotSignedIn(gpa, conn, io),
-                .signed_in => {
-                    var inner: wire.Builder = .init(gpa);
-                    defer inner.deinit();
-                    try inner.int(1, 20);
-                    try inner.bytes(2, "连接对象不能是自己");
+            if (wire.hasField(req, &.{local.client_field.port_mapping_connect})) {
+                switch (mode) {
+                    .not_signed_in => try sendNotSignedIn(gpa, conn, io),
+                    .portmap_same_account_err => {
+                        var inner: wire.Builder = .init(gpa);
+                        defer inner.deinit();
+                        try inner.int(1, 30043);
+                        try inner.bytes(2, "请登录被控相同账号后连接");
+                        try inner.int(3, 20);
 
-                    var notify: wire.Builder = .init(gpa);
-                    defer notify.deinit();
-                    try notify.int(1, local.center_msg.port_mapping_connect_resp);
-                    try notify.bytes(3, inner.buf.items);
+                        var env: wire.Builder = .init(gpa);
+                        defer env.deinit();
+                        try env.int(1, 20);
+                        try env.bytes(2, inner.buf.items);
 
-                    const resp = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
-                    defer gpa.free(resp);
-                    try writeTcpFrame(conn, io, resp);
-                },
-            }
-        } else if (wire.hasField(req, &.{local.client_field.get_device_list})) {
-            const inner = wire.blob(req, local.client_field.get_device_list) orelse return error.TestUnexpectedResult;
-            if (wire.uint(inner, 1) == null) return error.TestUnexpectedResult;
-            if (wire.uint(inner, 3)) |tid| {
-                if (tid != 0) return error.TestUnexpectedResult;
-            }
+                        var notify: wire.Builder = .init(gpa);
+                        defer notify.deinit();
+                        try notify.int(1, local.center_msg.port_mapping_connect_resp);
+                        try notify.bytes(3, env.buf.items);
 
-            switch (mode) {
-                .not_signed_in => try sendNotSignedIn(gpa, conn, io),
-                .signed_in => {
-                    const resp = try proto_device.encodeTestDeviceListResp(gpa, &.{
-                        .{ .id = "123456789", .alias = "linux-host", .online = true, .group = "ops" },
-                        .{ .id = "987654321", .alias = "win-host", .online = false, .group = "dev" },
-                    });
-                    defer gpa.free(resp);
-                    try writeTcpFrame(conn, io, resp);
-                },
-            }
-        } else if (wire.hasField(req, &.{local.client_field.conn_req})) {
-            const inner = wire.blob(req, local.client_field.conn_req) orelse return error.TestUnexpectedResult;
-            if (wire.uint(inner, 1) != proto_term.conn_type_cmd) return error.TestUnexpectedResult;
-            const dest = wire.blob(inner, 2) orelse return error.TestUnexpectedResult;
+                        const resp = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+                        defer gpa.free(resp);
+                        try writeTcpFrame(conn, io, resp);
+                    },
+                    .signed_in => {
+                        if (relay_port != 0) {
+                            var res: wire.Builder = .init(gpa);
+                            defer res.deinit();
+                            try res.bytes(1, "127.0.0.1");
+                            try res.int(2, relay_port);
+                            try res.bytes(3, "cer-pm-e2e");
 
-            switch (mode) {
-                .not_signed_in => try sendNotSignedIn(gpa, conn, io),
-                .signed_in => {
-                    const resp = try proto_term.encodeTestCmdConnRes(gpa, "127.0.0.1", relay_port, "cer-e2e-ticket", dest);
-                    defer gpa.free(resp);
-                    try writeTcpFrame(conn, io, resp);
-                },
+                            var env: wire.Builder = .init(gpa);
+                            defer env.deinit();
+                            try env.int(1, 20);
+                            try env.bytes(2, res.buf.items);
+
+                            var notify: wire.Builder = .init(gpa);
+                            defer notify.deinit();
+                            try notify.int(1, local.center_msg.port_mapping_connect_resp);
+                            try notify.bytes(3, env.buf.items);
+
+                            const resp = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+                            defer gpa.free(resp);
+                            try writeTcpFrame(conn, io, resp);
+                        } else {
+                            var inner: wire.Builder = .init(gpa);
+                            defer inner.deinit();
+                            try inner.int(1, 20);
+                            try inner.bytes(2, "连接对象不能是自己");
+
+                            var notify: wire.Builder = .init(gpa);
+                            defer notify.deinit();
+                            try notify.int(1, local.center_msg.port_mapping_connect_resp);
+                            try notify.bytes(3, inner.buf.items);
+
+                            const resp = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+                            defer gpa.free(resp);
+                            try writeTcpFrame(conn, io, resp);
+                        }
+                    },
+                }
+            } else if (wire.hasField(req, &.{local.client_field.port_mapping_rule_list})) {
+                const inner = wire.blob(req, local.client_field.port_mapping_rule_list) orelse return error.TestUnexpectedResult;
+                const uid = wire.blob(inner, 1) orelse return error.TestUnexpectedResult;
+                const dev = wire.blob(inner, 2) orelse return error.TestUnexpectedResult;
+                switch (mode) {
+                    .not_signed_in => try sendNotSignedIn(gpa, conn, io),
+                    .signed_in, .portmap_same_account_err => {
+                        var rule: wire.Builder = .init(gpa);
+                        defer rule.deinit();
+                        try rule.bytes(1, "rule-1");
+                        try rule.bytes(2, uid);
+                        try rule.bytes(3, dev);
+                        try rule.bytes(4, "ssh");
+                        try rule.bytes(5, "127.0.0.1");
+                        try rule.int(6, 2222);
+                        try rule.int(7, 22);
+                        try rule.int(8, 1);
+
+                        var list_res: wire.Builder = .init(gpa);
+                        defer list_res.deinit();
+                        try list_res.int(1, 0);
+                        try list_res.bytes(3, uid);
+                        try list_res.bytes(4, dev);
+                        try list_res.bytes(5, rule.buf.items);
+
+                        var env: wire.Builder = .init(gpa);
+                        defer env.deinit();
+                        try env.int(1, 20041);
+                        try env.bytes(2, list_res.buf.items);
+
+                        var notify: wire.Builder = .init(gpa);
+                        defer notify.deinit();
+                        try notify.int(1, local.center_msg.port_mapping_connect_resp);
+                        try notify.bytes(3, env.buf.items);
+
+                        const resp = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+                        defer gpa.free(resp);
+                        try writeTcpFrame(conn, io, resp);
+                    },
+                }
+            } else if (wire.hasField(req, &.{local.client_field.mutate_port_mapping_rule})) {
+                const inner = wire.blob(req, local.client_field.mutate_port_mapping_rule) orelse return error.TestUnexpectedResult;
+                const uid = wire.blob(inner, 1) orelse return error.TestUnexpectedResult;
+                if (uid.len == 0) return error.TestUnexpectedResult;
+                const rule_blob = wire.blob(inner, 3) orelse return error.TestUnexpectedResult;
+                const rule_uid = wire.blob(rule_blob, 2) orelse return error.TestUnexpectedResult;
+                if (rule_uid.len == 0) return error.TestUnexpectedResult;
+
+                switch (mode) {
+                    .not_signed_in => try sendNotSignedIn(gpa, conn, io),
+                    .signed_in, .portmap_same_account_err => {
+                        var created_rule: wire.Builder = .init(gpa);
+                        defer created_rule.deinit();
+                        try created_rule.bytes(1, "rule-new");
+
+                        var mut_res: wire.Builder = .init(gpa);
+                        defer mut_res.deinit();
+                        try mut_res.int(1, 0);
+                        try mut_res.bytes(3, created_rule.buf.items);
+
+                        var env: wire.Builder = .init(gpa);
+                        defer env.deinit();
+                        try env.int(1, 20042);
+                        try env.bytes(2, mut_res.buf.items);
+
+                        var notify: wire.Builder = .init(gpa);
+                        defer notify.deinit();
+                        try notify.int(1, local.center_msg.port_mapping_connect_resp);
+                        try notify.bytes(3, env.buf.items);
+
+                        const resp = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+                        defer gpa.free(resp);
+                        try writeTcpFrame(conn, io, resp);
+                    },
+                }
+            } else if (wire.hasField(req, &.{local.client_field.get_device_list})) {
+                const inner = wire.blob(req, local.client_field.get_device_list) orelse return error.TestUnexpectedResult;
+                if (wire.uint(inner, 1) == null) return error.TestUnexpectedResult;
+                if (wire.uint(inner, 3)) |tid| {
+                    if (tid != 0) return error.TestUnexpectedResult;
+                }
+
+                switch (mode) {
+                    .not_signed_in => try sendNotSignedIn(gpa, conn, io),
+                    .signed_in, .portmap_same_account_err => {
+                        const resp = try proto_device.encodeTestDeviceListResp(gpa, &.{
+                            .{ .id = "123456789", .alias = "linux-host", .online = true, .group = "ops" },
+                            .{ .id = "987654321", .alias = "win-host", .online = false, .group = "dev" },
+                        });
+                        defer gpa.free(resp);
+                        try writeTcpFrame(conn, io, resp);
+                    },
+                }
+            } else if (wire.hasField(req, &.{local.client_field.conn_req})) {
+                const inner = wire.blob(req, local.client_field.conn_req) orelse return error.TestUnexpectedResult;
+                if (wire.uint(inner, 1) != proto_term.conn_type_cmd) return error.TestUnexpectedResult;
+                const dest = wire.blob(inner, 2) orelse return error.TestUnexpectedResult;
+
+                switch (mode) {
+                    .not_signed_in => try sendNotSignedIn(gpa, conn, io),
+                    .signed_in, .portmap_same_account_err => {
+                        const resp = try proto_term.encodeTestCmdConnRes(gpa, "127.0.0.1", relay_port, "cer-e2e-ticket", dest);
+                        defer gpa.free(resp);
+                        try writeTcpFrame(conn, io, resp);
+                    },
+                }
             }
         }
     }
@@ -436,8 +560,7 @@ fn serveEncryptedPeerOnce(ts: *relay.TestServer, io: Io, gpa: Allocator, opts: F
                 if (df.msg_type == .forward_disconn) break;
                 if (df.msg_type != .peer_data) continue;
 
-                const data_in = try relay.Client.stripPeerPrefix(df.body);
-                const pt = try crypto_ss.decryptPacket(gpa, sess_key, data_in.payload);
+                const pt = try crypto_ss.decryptPacket(gpa, sess_key, df.body);
                 defer gpa.free(pt);
 
                 const pkt_bytes = wire.blob(pt, proto_term.peer_field.c2h_cmd_event) orelse return error.ProtocolError;
@@ -655,5 +778,317 @@ test "E2E: exec executes remote commands via encrypted relay, formats JSON, and 
 
         try testing.expectEqual(Exit.remote, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "invalid password") != null);
+    }
+}
+
+fn serveTcpEchoOnce(srv: *net.Server, io: Io, expected_port: u16) !void {
+    _ = expected_port;
+    const conn = try srv.accept(io);
+    defer conn.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var r = conn.reader(io, &rbuf);
+    var w = conn.writer(io, &wbuf);
+    var buf: [2048]u8 = undefined;
+    while (true) {
+        var iov: [1][]u8 = .{&buf};
+        const n = r.interface.readVec(&iov) catch break;
+        if (n == 0) continue;
+        w.interface.writeAll(buf[0..n]) catch break;
+        w.interface.flush() catch break;
+    }
+}
+
+fn servePortmapRelayOnce(ts: *relay.TestServer, io: Io, gpa: Allocator) !void {
+    const conn = try ts.srv.accept(io);
+    defer conn.close(io);
+
+    const f_auth = try relay.TestServer.readFrame(gpa, conn, io);
+    defer f_auth.deinit(gpa);
+    if (f_auth.msg_type != .forward or wire.blob(f_auth.body, 1) == null) return error.ProtocolError;
+
+    const fd_body = try forward.encodeForwardConnect(gpa, 77);
+    defer gpa.free(fd_body);
+    try relay.TestServer.writeFrame(conn, io, .forward_fd, fd_body);
+
+    const peer_body = try forward.encodeForwardConnect(gpa, 1);
+    defer gpa.free(peer_body);
+    try relay.TestServer.writeFrame(conn, io, .forward_connect, peer_body);
+
+    var target_sock: ?net.Stream = null;
+    defer if (target_sock) |s| s.close(io);
+
+    while (true) {
+        const rf = relay.TestServer.readFrame(gpa, conn, io) catch break;
+        defer rf.deinit(gpa);
+        if (rf.msg_type == .forward_disconn) break;
+        if (rf.msg_type != .forward_msg) continue;
+
+        const fm = try forward.parseForwardMsg(rf.body);
+        const mux = try transport.parseMuxFrame(fm.msg);
+        switch (mux.op) {
+            .open => {
+                const tgt = try transport.parseOpenPayload(mux.payload);
+                const addr = try net.IpAddress.parse(tgt.host, tgt.port);
+                target_sock = try addr.connect(io, .{ .mode = .stream });
+
+                const ok_mux = try transport.encodeMuxFrame(gpa, .open_ok, mux.stream_id, "");
+                defer gpa.free(ok_mux);
+                const ok_fm = try forward.encodeForwardMsg(gpa, 1, ok_mux, 0);
+                defer gpa.free(ok_fm);
+                try relay.TestServer.writeFrame(conn, io, .forward_msg, ok_fm);
+            },
+            .data => {
+                if (target_sock) |s| {
+                    var wbuf: [4096]u8 = undefined;
+                    var w = s.writer(io, &wbuf);
+                    try w.interface.writeAll(mux.payload);
+                    try w.interface.flush();
+
+                    var rbuf: [4096]u8 = undefined;
+                    var r = s.reader(io, &rbuf);
+                    var echo_buf: [2048]u8 = undefined;
+                    var echo_iov: [1][]u8 = .{&echo_buf};
+                    const n = r.interface.readVec(&echo_iov) catch 0;
+                    if (n > 0) {
+                        const d_mux = try transport.encodeMuxFrame(gpa, .data, mux.stream_id, echo_buf[0..n]);
+                        defer gpa.free(d_mux);
+                        const d_fm = try forward.encodeForwardMsg(gpa, 1, d_mux, 0);
+                        defer gpa.free(d_fm);
+                        try relay.TestServer.writeFrame(conn, io, .forward_msg, d_fm);
+                    }
+                }
+            },
+            .close => {
+                if (target_sock) |s| {
+                    s.close(io);
+                    target_sock = null;
+                }
+                const c_mux = try transport.encodeMuxFrame(gpa, .close, mux.stream_id, "");
+                defer gpa.free(c_mux);
+                const c_fm = try forward.encodeForwardMsg(gpa, 1, c_mux, 0);
+                defer gpa.free(c_fm);
+                try relay.TestServer.writeFrame(conn, io, .forward_msg, c_fm);
+                break;
+            },
+            else => {},
+        }
+    }
+}
+
+test "E2E: portmap list, add, rm decode msg_id=224 envelopes and send user_id" {
+    const io = testing.io;
+    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+
+    var addr_buf: [64]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+
+    // 1. list -> decodes msg_id=224 { 1: 20041, 2: PortMappingRuleListRes }
+    {
+        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
+        const res = try invokeCli(io, testing.allocator, addr, &.{ "portmap", "list", "123456789", "--user", "10001", "--json" });
+        defer res.deinit(testing.allocator);
+        try server_task.await(io);
+
+        try testing.expectEqual(Exit.ok, res.exit);
+        const parsed = try std.json.parseFromSlice([]const proto_portmap.Rule, testing.allocator, res.stdout, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 1), parsed.value.len);
+        try testing.expectEqualStrings("rule-1", parsed.value[0].rule_id);
+        try testing.expectEqual(@as(u16, 2222), parsed.value[0].local_port);
+    }
+
+    // 2. add -> sends user_id & prints created rule_id
+    {
+        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
+        const res = try invokeCli(io, testing.allocator, addr, &.{ "pm", "add", "123456789", "--user", "10001", "-L", "2222:127.0.0.1:22", "--name", "ssh" });
+        defer res.deinit(testing.allocator);
+        try server_task.await(io);
+
+        try testing.expectEqual(Exit.ok, res.exit);
+        try testing.expectEqualStrings("rule-new\n", res.stdout);
+    }
+
+    // 3. rm -> sends user_id
+    {
+        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
+        const res = try invokeCli(io, testing.allocator, addr, &.{ "pm", "rm", "123456789", "rule-new", "--user", "10001" });
+        defer res.deinit(testing.allocator);
+        try server_task.await(io);
+
+        try testing.expectEqual(Exit.ok, res.exit);
+    }
+}
+
+test "E2E: portmap surfaces Center 30043 same-account error and missing rule_id cleanly" {
+    const io = testing.io;
+    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+
+    var addr_buf: [64]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+
+    // 1. Center 30043 -> Exit.remote (6) with Chinese message
+    {
+        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .portmap_same_account_err });
+        const res = try invokeCli(io, testing.allocator, addr, &.{ "portmap", "123456789", "-L", "2222:127.0.0.1:22" });
+        defer res.deinit(testing.allocator);
+        try server_task.await(io);
+
+        try testing.expectEqual(Exit.remote, res.exit);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "30043") != null);
+    }
+
+    // 2. portmap up missing RULE_ID -> Exit.no_device (4)
+    {
+        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, testing.allocator, .signed_in, 0, 1 });
+        const res = try invokeCli(io, testing.allocator, addr, &.{ "portmap", "up", "linux-host", "no-such-rule", "--user", "10001" });
+        defer res.deinit(testing.allocator);
+        try server_task.await(io);
+
+        try testing.expectEqual(Exit.no_device, res.exit);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "portmap rule not found") != null);
+    }
+}
+
+test "E2E: portmap -L forwards TCP echo stream over forward.proto relay and proxy bridges stdio" {
+    const io = testing.io;
+
+    // 1. Direct portmap tunnel (`portmap -L 0:127.0.0.1:<echo_port>`)
+    {
+        var ipc_srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+        defer ipc_srv.deinit(io);
+        var ipc_addr_buf: [64]u8 = undefined;
+        const ipc_addr = try std.fmt.bufPrint(&ipc_addr_buf, "127.0.0.1:{d}", .{ipc_srv.socket.address.getPort()});
+
+        var echo_srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+        defer echo_srv.deinit(io);
+        const echo_port = echo_srv.socket.address.getPort();
+
+        var relay_srv = try relay.TestServer.init(io);
+        defer relay_srv.deinit(io);
+
+        var ipc_task = try io.concurrent(fakeServiceWithRelay, .{ &ipc_srv, io, testing.allocator, .signed_in, relay_srv.port(), 1 });
+        errdefer _ = ipc_task.cancel(io) catch {};
+        var echo_task = try io.concurrent(serveTcpEchoOnce, .{ &echo_srv, io, echo_port });
+        errdefer _ = echo_task.cancel(io) catch {};
+        var relay_task = try io.concurrent(servePortmapRelayOnce, .{ &relay_srv, io, testing.allocator });
+        errdefer _ = relay_task.cancel(io) catch {};
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var env: std.process.Environ.Map = .init(arena_state.allocator());
+        try env.put("TODESKCLI_CONFIG", "/nonexistent/todeskcli-test-config.json");
+        var out_w: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out_w.deinit();
+        var err_w: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer err_w.deinit();
+        var app: App = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .arena = arena_state.allocator(),
+            .env = &env,
+            .out = &out_w.writer,
+            .err = &err_w.writer,
+            .ipc_override = ipc_addr,
+        };
+
+        var ready_ev: Io.Event = .unset;
+        var bound_port = std.atomic.Value(u16).init(0);
+        var ext_stop = std.atomic.Value(bool).init(false);
+        const specs = [_]proto_portmap.ForwardSpec{.{
+            .bind = "127.0.0.1",
+            .local_port = 0,
+            .target_host = "127.0.0.1",
+            .target_port = echo_port,
+        }};
+
+        var tunnel_task = try io.concurrent(tools_portmap.runTunnel, .{ &app, tools_portmap.TunnelOpts{
+            .ipc_addr = ipc_addr,
+            .target_id = "123456789",
+            .specs = &specs,
+            .backend = .relay,
+            .no_reconnect = true,
+            .max_accepts = 1,
+            .external_stop = &ext_stop,
+            .ready_ev = &ready_ev,
+            .first_bound_port = &bound_port,
+        } });
+        errdefer {
+            ext_stop.store(true, .release);
+            _ = tunnel_task.await(io) catch {};
+        }
+
+        try ready_ev.wait(io);
+        const local_addr = try net.IpAddress.parseIp4("127.0.0.1", bound_port.load(.acquire));
+        var client = try local_addr.connect(io, .{ .mode = .stream });
+        {
+            var cwbuf: [256]u8 = undefined;
+            var cw = client.writer(io, &cwbuf);
+            try cw.interface.writeAll("ping-tunnel-e2e");
+            try cw.interface.flush();
+
+            var crbuf: [256]u8 = undefined;
+            var cr = client.reader(io, &crbuf);
+            var got: [15]u8 = undefined;
+            try cr.interface.readSliceAll(&got);
+            try testing.expectEqualStrings("ping-tunnel-e2e", &got);
+        }
+        client.close(io);
+
+        const tunnel_exit = try tunnel_task.await(io);
+        try testing.expectEqual(Exit.ok, tunnel_exit);
+        try testing.expect(std.mem.indexOf(u8, err_w.written(), "Listening on 127.0.0.1:") != null);
+
+        try ipc_task.await(io);
+        try relay_task.await(io);
+        try echo_task.await(io);
+    }
+
+    // 2. Proxy stdio bridge (`runProxyIo` -> Fake Relay -> TCP Echo)
+    {
+        var ipc_srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+        defer ipc_srv.deinit(io);
+        var ipc_addr_buf: [64]u8 = undefined;
+        const ipc_addr = try std.fmt.bufPrint(&ipc_addr_buf, "127.0.0.1:{d}", .{ipc_srv.socket.address.getPort()});
+
+        var echo_srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+        defer echo_srv.deinit(io);
+        const echo_port = echo_srv.socket.address.getPort();
+
+        var relay_srv = try relay.TestServer.init(io);
+        defer relay_srv.deinit(io);
+
+        var ipc_task = try io.concurrent(fakeServiceWithRelay, .{ &ipc_srv, io, testing.allocator, .signed_in, relay_srv.port(), 1 });
+        var echo_task = try io.concurrent(serveTcpEchoOnce, .{ &echo_srv, io, echo_port });
+        var relay_task = try io.concurrent(servePortmapRelayOnce, .{ &relay_srv, io, testing.allocator });
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var env: std.process.Environ.Map = .init(arena_state.allocator());
+        try env.put("TODESKCLI_CONFIG", "/nonexistent/todeskcli-test-config.json");
+        var out_w: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out_w.deinit();
+        var err_w: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer err_w.deinit();
+        var in_r = std.Io.Reader.fixed("hello-proxy-e2e");
+        var app: App = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .arena = arena_state.allocator(),
+            .env = &env,
+            .out = &out_w.writer,
+            .err = &err_w.writer,
+            .ipc_override = ipc_addr,
+        };
+
+        const exit = try tools_portmap.runProxyIo(&app, ipc_addr, "123456789", "127.0.0.1", echo_port, .relay, &in_r, &out_w.writer);
+        try testing.expectEqual(Exit.ok, exit);
+        try testing.expectEqualStrings("hello-proxy-e2e", out_w.written());
+
+        try ipc_task.await(io);
+        try relay_task.await(io);
+        try echo_task.await(io);
     }
 }
