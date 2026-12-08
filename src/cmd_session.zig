@@ -13,6 +13,7 @@ const relay = @import("relay.zig");
 const target = @import("target.zig");
 const tty = @import("tty.zig");
 const crypto_ss = @import("crypto_ss.zig");
+const wire = @import("wire.zig");
 const local = @import("proto/local.zig");
 const proto_device = @import("proto/device.zig");
 const proto_term = @import("proto/terminal.zig");
@@ -221,10 +222,11 @@ pub const Session = struct {
     target_alias: []const u8,
     external_device: bool,
     host_os: u32 = 0,
+    host_name: []const u8 = "",
     host_version: []const u8 = "",
     support_raw_terminal: bool = false,
     write_lock: Io.Mutex = .init,
-    peer_data_prefixed: bool = true,
+    peer_data_prefixed: bool = false,
 
     pub fn open(app: *App, info: ResolvedTarget) !OpenResult {
         var ticket_client = ipc.Client.connect(app.gpa, app.io, info.ipc_addr) catch |err| {
@@ -334,19 +336,29 @@ pub const Session = struct {
                     const ar = h2c.auth_result orelse {
                         return .{ .exit = app.fail(.remote, "unexpected auth response from {s}", .{info.target_id}) };
                     };
-                    log.debug("auth status={d} host_os={d} host_name={s} host_ver={s} raw_term={} rekey={}", .{
+                    const first_nul = std.mem.indexOfScalar(u8, ar.session_key, 0);
+                    const key_cstr = if (first_nul) |idx| ar.session_key[0..idx] else ar.session_key;
+                    const key_ascii = blk: {
+                        for (key_cstr) |b| {
+                            if (b < 0x20 or b > 0x7e) break :blk false;
+                        }
+                        break :blk true;
+                    };
+                    log.debug("auth status={d} host_os={d} host_name={s} host_ver={s} raw_term={} key_len={d} key_ascii={} key_nul={?d}", .{
                         @backingInt(ar.status),
                         ar.host_os,
                         ar.host_name,
                         ar.host_version,
                         ar.support_raw_terminal,
-                        ar.session_key.len != 0,
+                        ar.session_key.len,
+                        key_ascii,
+                        first_nul,
                     });
 
                     switch (ar.status) {
                         .ok => {
                             if (ar.session_key.len != 0) {
-                                master_key = crypto_ss.evpBytesToKey(ar.session_key);
+                                master_key = crypto_ss.evpBytesToKey(key_cstr);
                             }
                             return .{ .ok = .{
                                 .gpa = app.gpa,
@@ -357,6 +369,7 @@ pub const Session = struct {
                                 .target_alias = info.target_alias,
                                 .external_device = info.external_device,
                                 .host_os = ar.host_os,
+                                .host_name = ar.host_name,
                                 .host_version = ar.host_version,
                                 .support_raw_terminal = ar.support_raw_terminal,
                             } };
@@ -383,12 +396,13 @@ pub const Session = struct {
         s.relay_client.shutdown();
     }
 
-    pub fn sendCmdText(s: *Session, text: []const u8, flag: bool) !void {
-        const c2h = try proto_term.encodeClientCmdText(s.gpa, text, flag);
-        defer s.gpa.free(c2h);
-        const enc = try crypto_ss.encryptPacket(s.gpa, s.io, s.master_key, c2h);
+    fn sendEncryptedPeerData(s: *Session, kind: []const u8, plain: []const u8) !void {
+        const enc = try crypto_ss.encryptPacket(s.gpa, s.io, s.master_key, plain);
         defer s.gpa.free(enc);
 
+        log.debug("send peer_data kind={s} prefixed={} plain_len={d} enc_len={d}", .{
+            kind, s.peer_data_prefixed, plain.len, enc.len,
+        });
         try s.write_lock.lock(s.io);
         defer s.write_lock.unlock(s.io);
         if (s.peer_data_prefixed) {
@@ -398,19 +412,22 @@ pub const Session = struct {
         }
     }
 
+    pub fn sendCmdText(s: *Session, text: []const u8, flag: bool) !void {
+        const c2h = try proto_term.encodeClientCmdText(s.gpa, text, flag);
+        defer s.gpa.free(c2h);
+        try s.sendEncryptedPeerData("text", c2h);
+    }
+
+    pub fn sendCmdCommand(s: *Session, cmd_code: u32, flag: bool) !void {
+        const c2h = try proto_term.encodeClientCmdCommand(s.gpa, cmd_code, flag);
+        defer s.gpa.free(c2h);
+        try s.sendEncryptedPeerData("command", c2h);
+    }
+
     pub fn sendCmdPayload(s: *Session, kind: u32, data: []const u8) !void {
         const c2h = try proto_term.encodeClientCmdPayload(s.gpa, kind, data);
         defer s.gpa.free(c2h);
-        const enc = try crypto_ss.encryptPacket(s.gpa, s.io, s.master_key, c2h);
-        defer s.gpa.free(enc);
-
-        try s.write_lock.lock(s.io);
-        defer s.write_lock.unlock(s.io);
-        if (s.peer_data_prefixed) {
-            try s.relay_client.sendPrefixedPeerFrame(.peer_data, enc);
-        } else {
-            try s.relay_client.sendPeerData(enc);
-        }
+        try s.sendEncryptedPeerData("payload", c2h);
     }
 
     pub fn sendHeartbeat(s: *Session) !void {
@@ -433,16 +450,44 @@ pub const Session = struct {
                 .forward_break => continue,
                 .forward_disconn, .disconn, .cmd_close => return .closed,
                 .peer_data => {
-                    const prefixed = relay.Client.stripPeerPrefix(frame.body) catch continue;
+                    const prefixed = relay.Client.stripPeerPrefix(frame.body) catch |err| {
+                        log.debug("peer_data strip failed ({t}, len={d})", .{ err, frame.body.len });
+                        continue;
+                    };
                     const pt = crypto_ss.decryptPacket(s.gpa, s.master_key, prefixed.payload) catch |err| {
-                        log.debug("peer_data decrypt failed ({t}, len={d})", .{ err, prefixed.payload.len });
+                        log.debug("peer_data decrypt failed ({t}, peer_fd={d}, len={d})", .{ err, prefixed.peer_fd, prefixed.payload.len });
                         continue;
                     };
                     defer s.gpa.free(pt);
 
-                    const h2c = proto_term.parseHostToClient(arena, pt) catch continue;
+                    var field_buf: [128]u8 = undefined;
+                    var fbs = std.Io.Writer.fixed(&field_buf);
+                    var fit = wire.Iterator.init(pt);
+                    var count: usize = 0;
+                    while (fit.next() catch null) |fld| {
+                        if (count < 16) {
+                            if (count > 0) fbs.writeByte(',') catch {};
+                            fbs.print("{d}", .{fld.number}) catch {};
+                        }
+                        count += 1;
+                    }
+                    log.debug("h2c pt_len={d} peer_fd={d} fields=[{s}] (total={d})", .{
+                        pt.len, prefixed.peer_fd, fbs.buffered(), count,
+                    });
+
+                    const h2c = proto_term.parseHostToClient(arena, pt) catch |err| {
+                        log.debug("h2c parse failed ({t}, pt_len={d})", .{ err, pt.len });
+                        continue;
+                    };
                     var out_buf: std.ArrayList(u8) = .empty;
                     if (h2c.cmd_packet) |cp| {
+                        log.debug("h2c cmd_packet type={d} text_len={d} has_payload={} has_pty_sess={} has_pty_stream={}", .{
+                            cp.packet_type,
+                            cp.text.len,
+                            cp.payload != null,
+                            cp.pty_session != null,
+                            cp.pty_stream != null,
+                        });
                         if (cp.text.len != 0) try out_buf.appendSlice(arena, cp.text);
                         if (cp.payload) |p| {
                             if (p.data.len != 0) try out_buf.appendSlice(arena, p.data);
@@ -452,6 +497,7 @@ pub const Session = struct {
                         }
                     }
                     if (h2c.text_event) |te| {
+                        log.debug("h2c text_event len={d} extra_len={d} flag={d}", .{ te.text.len, te.extra.len, te.flag });
                         if (te.text.len != 0) try out_buf.appendSlice(arena, te.text);
                     }
                     if (out_buf.items.len != 0) return .{ .output = out_buf.items };

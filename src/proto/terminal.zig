@@ -238,6 +238,7 @@ pub const CmdPacket = struct {
 };
 
 pub const packet_type_text: u32 = 0;
+pub const packet_type_command: u32 = 1;
 pub const packet_type_payload: u32 = 2;
 pub const packet_type_pty_session: u32 = 6;
 pub const packet_type_pty_stream: u32 = 7;
@@ -261,12 +262,26 @@ pub fn encodeClientAuthRequest(gpa: Allocator, req: AuthRequest) Allocator.Error
     return c2h.toOwned();
 }
 
-/// Encodes `ClientToHost { 27 (cmd_event): CmdPacket { 1: 0, 2: cmd_text, 4: flag } }`.
+/// Encodes `ClientToHost { 27 (cmd_event): CmdPacket { 2: cmd_text, 4: flag } }`.
+/// Omits field `1` when `packet_type_text == 0` (proto3 canonical encoding).
 pub fn encodeClientCmdText(gpa: Allocator, cmd_text: []const u8, flag: bool) Allocator.Error![]u8 {
     var pkt: wire.Builder = .init(gpa);
     defer pkt.deinit();
-    try pkt.int(1, packet_type_text);
     if (cmd_text.len != 0) try pkt.bytes(2, cmd_text);
+    if (flag) try pkt.int(4, 1);
+
+    var c2h: wire.Builder = .init(gpa);
+    errdefer c2h.deinit();
+    try c2h.bytes(peer_field.c2h_cmd_event, pkt.buf.items);
+    return c2h.toOwned();
+}
+
+/// Encodes `ClientToHost { 27 (cmd_event): CmdPacket { 1: 1, 3: cmd_code, 4: flag } }`.
+pub fn encodeClientCmdCommand(gpa: Allocator, cmd_code: u32, flag: bool) Allocator.Error![]u8 {
+    var pkt: wire.Builder = .init(gpa);
+    defer pkt.deinit();
+    try pkt.int(1, packet_type_command);
+    if (cmd_code != 0) try pkt.int(3, cmd_code);
     if (flag) try pkt.int(4, 1);
 
     var c2h: wire.Builder = .init(gpa);
@@ -704,6 +719,14 @@ test "encodeClientAuthRequest, encodeClientCmdText, and parseHostToClient round-
     try testing.expectEqual(packet_type_text, cmd_parsed.packet_type);
     try testing.expectEqualStrings("whoami\r\n", cmd_parsed.text);
     try testing.expect(cmd_parsed.flag);
+
+    const cmd_ctrl_c2h = try encodeClientCmdCommand(testing.allocator, 3, true);
+    defer testing.allocator.free(cmd_ctrl_c2h);
+    const cmd_ctrl_inner = wire.blob(cmd_ctrl_c2h, peer_field.c2h_cmd_event) orelse return error.TestUnexpectedResult;
+    const cmd_ctrl_parsed = try parsePacket(arena, cmd_ctrl_inner);
+    try testing.expectEqual(packet_type_command, cmd_ctrl_parsed.packet_type);
+    try testing.expectEqual(@as(u64, 3), cmd_ctrl_parsed.seq);
+    try testing.expect(cmd_ctrl_parsed.flag);
 
     const h2c_auth_bytes = try encodeTestHostAuthResult(testing.allocator, .ok, 1, "fake-host", "5.5.0.0", "sess-k");
     defer testing.allocator.free(h2c_auth_bytes);

@@ -17,6 +17,33 @@ const proto_term = @import("../proto/terminal.zig");
 pub const normalizeDeviceQuery = cmd_session.normalizeDeviceQuery;
 pub const isDirectDeviceCode = cmd_session.isDirectDeviceCode;
 
+pub const ClassicLineAction = union(enum) {
+    detach,
+    help,
+    send: []const u8,
+};
+
+/// Parses one line read in cooked (non-PTY) interactive mode for escape commands
+/// (`~.`, `~?`, `~~...`) after stripping trailing `\r`/`\n`.
+pub fn processClassicLine(raw_line: []const u8, esc: ?u8) ClassicLineAction {
+    var line = raw_line;
+    if (line.len > 0 and line[line.len - 1] == '\n') line = line[0 .. line.len - 1];
+    if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+    if (esc) |c| {
+        if (line.len == 2 and line[0] == c and line[1] == '.') return .detach;
+        if (line.len == 2 and line[0] == c and line[1] == '?') return .help;
+        if (line.len >= 2 and line[0] == c and line[1] == c) return .{ .send = line[1..] };
+    }
+    return .{ .send = line };
+}
+
+fn printClassicHelp(err_w: *Io.Writer, esc: u8) void {
+    err_w.print("\nSupported escapes:\n  {c}.  terminate connection\n  {c}{c} send {c} literally\n  {c}?  this help\n", .{
+        esc, esc, esc, esc, esc,
+    }) catch {};
+    err_w.flush() catch {};
+}
+
 const usage_text =
     \\Usage: todeskcli terminal DEVICE [SESSION_ID] [OPTIONS]
     \\
@@ -155,12 +182,25 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     tty.initConsole();
     const stdin = Io.File.stdin();
     const is_tty = stdin.isTty(app.io) catch false;
-    var raw_tty: ?tty.Raw = if (is_tty) (tty.Raw.enter(stdin.handle) catch null) else null;
+    const use_raw = is_tty and session.support_raw_terminal;
+    var raw_tty: ?tty.Raw = if (use_raw) (tty.Raw.enter(stdin.handle) catch null) else null;
     defer if (raw_tty) |r| r.restore();
 
     if (is_tty) {
         const esc_str: []const u8 = if (escape) |c| &.{c} else "none";
-        try app.err.print("connected to {s} (detach with {s}.)\r\n", .{ session.target_id, esc_str });
+        if (use_raw) {
+            if (session.host_name.len != 0) {
+                try app.err.print("connected to {s} ({s}; detach with {s}.)\r\n", .{ session.target_id, session.host_name, esc_str });
+            } else {
+                try app.err.print("connected to {s} (detach with {s}.)\r\n", .{ session.target_id, esc_str });
+            }
+        } else {
+            if (session.host_name.len != 0) {
+                try app.err.print("connected to {s} ({s}, classic cmd; detach with {s}.)\n", .{ session.target_id, session.host_name, esc_str });
+            } else {
+                try app.err.print("connected to {s} (classic cmd; detach with {s}.)\n", .{ session.target_id, esc_str });
+            }
+        }
         try app.err.flush();
     }
 
@@ -221,8 +261,9 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             var r = Io.File.stdin().readerStreaming(s.io, &rbuf);
             var chunk: [256]u8 = undefined;
             while (!stop.load(.acquire)) {
-                const n = r.interface.readSliceShort(&chunk) catch break;
-                if (n == 0) break;
+                var iov: [1][]u8 = .{&chunk};
+                const n = r.interface.readVec(&iov) catch break;
+                if (n == 0) continue;
                 filtered.clearRetainingCapacity();
                 const ev = filter.feed(chunk[0..n], &filtered, s.gpa) catch break;
                 if (filtered.items.len != 0) {
@@ -252,13 +293,86 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             }
             stop.store(true, .release);
         }
+
+        fn sendClassicLine(
+            s: *cmd_session.Session,
+            err_w: *Io.Writer,
+            esc: ?u8,
+            det: *std.atomic.Value(bool),
+            stop: *std.atomic.Value(bool),
+            raw_line: []const u8,
+            line_buf: *std.ArrayList(u8),
+        ) enum { cont, detach } {
+            switch (processClassicLine(raw_line, esc)) {
+                .detach => {
+                    det.store(true, .release);
+                    stop.store(true, .release);
+                    return .detach;
+                },
+                .help => {
+                    if (esc) |c| printClassicHelp(err_w, c);
+                    return .cont;
+                },
+                .send => |text| {
+                    const eol: []const u8 = if (s.host_os == 1) "\r\n" else "\n";
+                    line_buf.clearRetainingCapacity();
+                    line_buf.appendSlice(s.gpa, text) catch return .detach;
+                    line_buf.appendSlice(s.gpa, eol) catch return .detach;
+                    s.sendCmdText(line_buf.items, false) catch return .detach;
+                    return .cont;
+                },
+            }
+        }
+
+        fn lineStdinLoop(
+            s: *cmd_session.Session,
+            err_w: *Io.Writer,
+            esc: ?u8,
+            det: *std.atomic.Value(bool),
+            stop: *std.atomic.Value(bool),
+            done: *Io.Event,
+        ) void {
+            defer done.set(s.io);
+            var pending: std.ArrayList(u8) = .empty;
+            defer pending.deinit(s.gpa);
+            var send_buf: std.ArrayList(u8) = .empty;
+            defer send_buf.deinit(s.gpa);
+
+            var rbuf: [1024]u8 = undefined;
+            var r = Io.File.stdin().readerStreaming(s.io, &rbuf);
+            var chunk: [256]u8 = undefined;
+            while (!stop.load(.acquire)) {
+                var iov: [1][]u8 = .{&chunk};
+                const n = r.interface.readVec(&iov) catch break;
+                if (n == 0) continue;
+                pending.appendSlice(s.gpa, chunk[0..n]) catch break;
+
+                while (std.mem.indexOfScalar(u8, pending.items, '\n')) |nl_idx| {
+                    const raw_line = pending.items[0 .. nl_idx + 1];
+                    const action = sendClassicLine(s, err_w, esc, det, stop, raw_line, &send_buf);
+                    const rest_len = pending.items.len - (nl_idx + 1);
+                    if (rest_len > 0) {
+                        std.mem.copyForwards(u8, pending.items[0..rest_len], pending.items[nl_idx + 1 ..]);
+                    }
+                    pending.items.len = rest_len;
+                    if (action == .detach) return;
+                }
+            }
+            if (!stop.load(.acquire) and pending.items.len != 0) {
+                if (sendClassicLine(s, err_w, esc, det, stop, pending.items, &send_buf) == .detach) return;
+            }
+            stop.store(true, .release);
+        }
     };
 
     var recv_task = try app.io.concurrent(Workers.recvLoop, .{ &session, app.out, &stop_flag, &done_event });
     errdefer recv_task.cancel(app.io);
     var hb_task = try app.io.concurrent(Workers.heartbeatLoop, .{ &session, &stop_flag });
     errdefer hb_task.cancel(app.io);
-    var in_task = try app.io.concurrent(Workers.stdinLoop, .{ &session, app.err, escape, is_tty, &detached, &stop_flag, &done_event });
+    var in_task = if (is_tty and !use_raw)
+        try app.io.concurrent(Workers.lineStdinLoop, .{ &session, app.err, escape, &detached, &stop_flag, &done_event })
+    else
+        try app.io.concurrent(Workers.stdinLoop, .{ &session, app.err, escape, is_tty, &detached, &stop_flag, &done_event });
     errdefer in_task.cancel(app.io);
 
     done_event.wait(app.io) catch {};
@@ -338,4 +452,28 @@ test "terminal validates CLI flags, help, password conflict, escape, shell, and 
 
     err_w.clearRetainingCapacity();
     try testing.expectEqual(Exit.usage, try run(&app, &.{ "123456789", "--shell", "bogus" }));
+}
+
+test "processClassicLine handles detach, help, escaped tilde, normal lines, and custom escapes" {
+    try testing.expectEqual(ClassicLineAction.detach, processClassicLine("~.\n", '~'));
+    try testing.expectEqual(ClassicLineAction.detach, processClassicLine("~.\r\n", '~'));
+    try testing.expectEqual(ClassicLineAction.help, processClassicLine("~?\n", '~'));
+
+    switch (processClassicLine("~~dir\n", '~')) {
+        .send => |s| try testing.expectEqualStrings("~dir", s),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (processClassicLine("echo hello\r\n", '~')) {
+        .send => |s| try testing.expectEqualStrings("echo hello", s),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (processClassicLine("\n", '~')) {
+        .send => |s| try testing.expectEqualStrings("", s),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(ClassicLineAction.detach, processClassicLine("!.\n", '!'));
+    switch (processClassicLine("~.\n", null)) {
+        .send => |s| try testing.expectEqualStrings("~.", s),
+        else => return error.TestUnexpectedResult,
+    }
 }
