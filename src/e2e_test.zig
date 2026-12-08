@@ -129,6 +129,15 @@ fn fakeServiceWithRelay(srv: *net.Server, io: Io, gpa: Allocator, mode: Mode, re
                 switch (mode) {
                     .not_signed_in => try sendNotSignedIn(gpa, conn, io),
                     .portmap_same_account_err => {
+                        // The Linux service can push message 189 before the connect reply.
+                        var notice: wire.Builder = .init(gpa);
+                        defer notice.deinit();
+                        try notice.int(1, 189);
+                        try notice.bytes(3, "\x0a\x09" ++ "123456789" ++ "\x18\x01\x22\x00\xf0\x06\x01");
+                        const pushed = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notice.buf.items);
+                        defer gpa.free(pushed);
+                        try writeTcpFrame(conn, io, pushed);
+
                         var inner: wire.Builder = .init(gpa);
                         defer inner.deinit();
                         try inner.int(1, 30043);
@@ -194,6 +203,15 @@ fn fakeServiceWithRelay(srv: *net.Server, io: Io, gpa: Allocator, mode: Mode, re
                 switch (mode) {
                     .not_signed_in => try sendNotSignedIn(gpa, conn, io),
                     .signed_in, .portmap_same_account_err => {
+                        // Message 224 also carries other operations, including 20005.
+                        var notice: wire.Builder = .init(gpa);
+                        defer notice.deinit();
+                        try notice.int(1, local.center_msg.port_mapping_connect_resp);
+                        try notice.bytes(3, "\x08\xa5\x9c\x01\x12\x0b\x0a\x05" ++ "10001" ++ "\x12\x02[]");
+                        const pushed = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notice.buf.items);
+                        defer gpa.free(pushed);
+                        try writeTcpFrame(conn, io, pushed);
+
                         var rule: wire.Builder = .init(gpa);
                         defer rule.deinit();
                         try rule.bytes(1, "rule-1");

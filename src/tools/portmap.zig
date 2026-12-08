@@ -31,6 +31,29 @@ pub const TicketOutcome = union(enum) {
     exit: Exit,
 };
 
+pub const Response = enum(u64) {
+    connect = 20,
+    rule_list = 20041,
+    rule_mutation = 20042,
+};
+
+/// Wait for the matching Center response, ignoring unsolicited notifications.
+/// The caller owns the returned frame.
+pub fn recvResponse(client: *ipc.Client, response: Response) ![]u8 {
+    for (0..64) |_| {
+        const frame = try client.recvFrame();
+        if (local.parseCenterNotify(frame)) |notify| {
+            if (local.parseErrorResp(frame) != null) return frame;
+            if (notify.msg_id == local.center_msg.port_mapping_connect_resp) {
+                const envelope = pm.unwrapEnvelope(notify.payload);
+                if (envelope.sub_op == 0 or envelope.sub_op == @backingInt(response)) return frame;
+            }
+        }
+        client.gpa.free(frame);
+    }
+    return error.UnexpectedResponse;
+}
+
 pub fn resolveBackend(app: *App, cfg_transport: []const u8) !transport.Backend {
     if (app.env.get("TODESKCLI_TRANSPORT")) |ev| {
         if (ev.len != 0) {
@@ -72,7 +95,7 @@ pub fn acquirePortmapTicket(
     defer app.gpa.free(req);
     try client.sendFrame(req);
 
-    const resp = client.recvCenterNotify() catch |err| {
+    const resp = recvResponse(&client, .connect) catch |err| {
         return .{ .exit = app.fail(.connect, "failed reading portmap connect ticket: {t}", .{err}) };
     };
     defer app.gpa.free(resp);

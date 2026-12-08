@@ -186,10 +186,7 @@ fn runList(app: *App, args: []const [:0]const u8) !Exit {
     defer app.gpa.free(req);
     try client.sendFrame(req);
 
-    const resp = client.recvCenterNotify() catch |err| {
-        if (err == error.EndOfStream) {
-            return app.fail(.usage, "ToDesk_Service closed stream (field 171 requires non-empty --user USERID and DEVICE)", .{});
-        }
+    const resp = tools_portmap.recvResponse(&client, .rule_list) catch |err| {
         return app.fail(.connect, "failed reading portmap rule list: {t}", .{err});
     };
     defer app.gpa.free(resp);
@@ -289,7 +286,7 @@ fn runAdd(app: *App, args: []const [:0]const u8) !Exit {
     defer app.gpa.free(req);
     try client.sendFrame(req);
 
-    const resp = client.recvCenterNotify() catch |err| {
+    const resp = tools_portmap.recvResponse(&client, .rule_mutation) catch |err| {
         return app.fail(.connect, "failed reading portmap add response: {t}", .{err});
     };
     defer app.gpa.free(resp);
@@ -355,7 +352,7 @@ fn runRm(app: *App, args: []const [:0]const u8) !Exit {
     defer app.gpa.free(req);
     try client.sendFrame(req);
 
-    const resp = client.recvCenterNotify() catch |err| {
+    const resp = tools_portmap.recvResponse(&client, .rule_mutation) catch |err| {
         return app.fail(.connect, "failed reading portmap rm response: {t}", .{err});
     };
     defer app.gpa.free(resp);
@@ -432,7 +429,7 @@ pub fn runUpWithOpts(app: *App, args: []const [:0]const u8, max_accepts: ?usize)
     defer app.gpa.free(req);
     try client.sendFrame(req);
 
-    const resp = client.recvCenterNotify() catch |err| {
+    const resp = tools_portmap.recvResponse(&client, .rule_list) catch |err| {
         client.close();
         return app.fail(.connect, "failed reading portmap rules for {s}: {t}", .{ target_id, err });
     };
