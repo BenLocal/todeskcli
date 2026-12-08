@@ -213,7 +213,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
         .exit => |code| return code,
     };
 
-    var session = switch (try cmd_session.Session.open(app, resolved_target)) {
+    var session = switch (try cmd_session.Session.open(app, resolved_target, null)) {
         .ok => |s| s,
         .exit => |code| return code,
     };

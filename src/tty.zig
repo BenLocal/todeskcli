@@ -156,17 +156,16 @@ pub const Raw = if (is_windows) struct {
 pub fn readPassword(arena: Allocator, io: Io, err_w: *Io.Writer, prompt: []const u8) ![]const u8 {
     const stdin = Io.File.stdin();
     const is_tty = stdin.isTty(io) catch false;
-    var saved: ?Raw = null;
-    if (is_tty) {
-        try err_w.writeAll(prompt);
-        try err_w.flush();
-        saved = Raw.noEcho(stdin.handle) catch null;
-    }
+    const saved: ?Raw = if (is_tty) try Raw.noEcho(stdin.handle) else null;
     defer if (saved) |s| {
         s.restore();
         err_w.writeByte('\n') catch {};
         err_w.flush() catch {};
     };
+    if (is_tty) {
+        try err_w.writeAll(prompt);
+        try err_w.flush();
+    }
 
     var rbuf: [256]u8 = undefined;
     var r = stdin.readerStreaming(io, &rbuf);

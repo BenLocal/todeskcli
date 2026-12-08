@@ -442,9 +442,9 @@ M3 **不预设必做**，仅在同时满足以下条件时启动：
 
 - **远程 CMD 认证与中继会话（已由 ToDesk `5.5.0.0` 实机与反汇编验证）**：
   - 控制面通过 `LocalClientToServer` `field 2`（`ConnIdReq { 1: 0x801, 2: target_id }`）取票，响应为 `field 26`（`msg_id=36`：`relay_host`, `relay_port`, `cer`），支持外部 9 位设备代码免绑定鉴权；
-  - TCP 中继帧 `uint32_be(1 + body.len) + uint8(msg_type)`：`1=Forward`, `6=ForwardFd`, `2=ForwardConnect`, `7=ForwardBreak`（保活心跳 `ForwardConnect { 1: peer_fd }`）, `101=peer_data`, `102=peer_auth`；
+  - TCP 中继帧使用 `uint32_be(1 + body.len) + uint8(msg_type)`。消息类型包括 `1=Forward`、`6=ForwardFd`、`2=ForwardConnect`、`7=ForwardBreak`、`101=peer_data` 和 `102=peer_auth`。CMD 心跳的字段 `1` 填写 `ForwardFd` 分配给本端的连接 ID。
   - 对端负载采用 **SIP004 per-packet `xchacha20-ietf-poly1305`**：初始主密钥为 `EVP_BytesToKey_MD5(password ++ host_device_id)`（32B），每个密文包前附 32B 随机 `salt` 并通过 `HKDF-SHA1(master_key, salt, "ss-subkey")` 派生 32B 子密钥，以全零 24B nonce 加密；
-  - 认证帧（`mtype=102`，带 4B 大端 `peer_fd` 前缀）：发送 `ClientToHost { 4: AuthRequest }`，接收 `HostToClient { 4: AuthResult }`（密码错误时对端可能回明文 `status=3`；认证成功且 `AuthResult.f12` `session_key` 非空时切换 `EVP_BytesToKey_MD5(session_key)` 并记录 `host_os`/`host_name`/`host_version`）；
+  - CMD 认证请求（`mtype=102`）使用 `ForwardFd` 分配给本端的连接 ID。4 字节帧前缀按大端写入该 ID，`ClientToHost { 4: AuthRequest }` 的内层字段 `1` 填写该 ID 字节交换后的整数。对端返回 `HostToClient { 4: AuthResult }`，密码错误时可能回明文 `status=3`。认证成功且 `AuthResult.f12` 的 `session_key` 非空时，双方使用 `EVP_BytesToKey_MD5(session_key)` 派生后续通信密钥。
   - 数据帧（`mtype=101`）：默认不带 `4B peer_fd` 前缀（匹配 `CCMDClientConnection::processOutgoingMessage`；解码端兼容可选 `4B` 前缀），承载加密的 `ClientToHost { 27: CmdPacket }` / `HostToClient { 19: TextEvent, 27: CmdPacket }`。发送 `packet_type=0` 文本帧时按 proto3 规范省略默认值字段 `1`。`terminal` 在 `support_raw_terminal=true` 时进入 TTY raw 模式；在 `support_raw_terminal=false` 的经典 CMD 会话下保持规范行缓冲与本地回显，并支持 `~.` / `~?` / `~~` 行内脱离；`exec`（短别名 `x`）通过随机 hex nonce 哨兵（兼容 Windows `cmd.exe` `^` 转义与 POSIX `printf`）捕获输出与退出码，支持 `-t`/`--timeout`、`--raw` 及 `--json`（`{"device_id","command","exit_code","output"}`）。
 
 ---

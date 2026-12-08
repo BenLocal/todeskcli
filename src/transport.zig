@@ -171,7 +171,7 @@ pub const RelayTransport = struct {
     pub fn sendHeartbeat(t: *RelayTransport) !void {
         try t.write_lock.lock(t.io);
         defer t.write_lock.unlock(t.io);
-        try t.relay_client.sendHeartbeat();
+        try t.relay_client.sendHeartbeat(t.relay_client.peer_fd);
     }
 
     /// Receives the next mux frame, skipping heartbeats and non-mux control noise.

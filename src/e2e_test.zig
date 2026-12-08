@@ -25,6 +25,7 @@ const proto_portmap = @import("proto/portmap.zig");
 const proto_term = @import("proto/terminal.zig");
 const cmd_status = @import("cmd/status.zig");
 const cmd_exec = @import("cmd/exec.zig");
+const cmd_session = @import("cmd_session.zig");
 const tools_portmap = @import("tools/portmap.zig");
 
 const Mode = enum {
@@ -287,6 +288,14 @@ fn fakeServiceWithRelay(srv: *net.Server, io: Io, gpa: Allocator, mode: Mode, re
                 switch (mode) {
                     .not_signed_in => try sendNotSignedIn(gpa, conn, io),
                     .signed_in, .portmap_same_account_err => {
+                        var notify: wire.Builder = .init(gpa);
+                        defer notify.deinit();
+                        try notify.int(1, 248);
+                        try notify.bytes(3, "unrelated Center notification");
+                        const push = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+                        defer gpa.free(push);
+                        try writeTcpFrame(conn, io, push);
+
                         const resp = try proto_term.encodeTestCmdConnRes(gpa, "127.0.0.1", relay_port, "cer-e2e-ticket", dest);
                         defer gpa.free(resp);
                         try writeTcpFrame(conn, io, resp);
@@ -511,6 +520,7 @@ fn serveEncryptedPeerOnce(ts: *relay.TestServer, io: Io, gpa: Allocator, opts: F
     defer p_auth.deinit(gpa);
     if (p_auth.msg_type != .peer_auth) return error.ProtocolError;
     const auth_in = try relay.Client.stripPeerPrefix(p_auth.body);
+    try testing.expectEqual(@as(u32, 42), auth_in.peer_fd);
 
     var master_key = try crypto_ss.masterKeyForAuth(gpa, opts.expected_pass, opts.target_id);
     defer std.crypto.secureZero(u8, &master_key);
@@ -524,6 +534,7 @@ fn serveEncryptedPeerOnce(ts: *relay.TestServer, io: Io, gpa: Allocator, opts: F
     defer gpa.free(decrypted);
 
     const auth_req = wire.blob(decrypted, proto_term.peer_field.c2h_auth_request) orelse return error.ProtocolError;
+    try testing.expectEqual(@as(?u64, @byteSwap(@as(u32, 42))), wire.uint(auth_req, 1));
     const req_pw = wire.blob(auth_req, 4) orelse "";
     if (!std.mem.eql(u8, req_pw, opts.expected_pass)) {
         const deny = try proto_term.encodeTestHostAuthResult(gpa, .invalid_password, 0, "", "", "");
@@ -678,6 +689,105 @@ test "E2E: terminal resolves target device, authenticates over SIP004 relay, and
         try testing.expect(std.mem.indexOf(u8, res.stderr, "invalid password") != null);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "bad-pass") == null);
     }
+}
+
+test "E2E: terminal uses a device code if Center rejects the discovered account" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var err_w: Io.Writer.Allocating = .init(gpa);
+    defer err_w.deinit();
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", home);
+    try env.put("TODESKCLI_CONFIG", "/nonexistent/todeskcli-test-config.json");
+    const data_dir = switch (@import("builtin").os.tag) {
+        .windows => "ToDesk",
+        .macos => "Library/Application Support/ToDesk",
+        else => ".local/share/todesk",
+    };
+    if (@import("builtin").os.tag == .windows) try env.put("APPDATA", home);
+    try tmp.dir.createDirPath(io, data_dir);
+    const account_file = try std.fs.path.join(arena, &.{ data_dir, "apps_10001.json" });
+    try tmp.dir.writeFile(io, .{ .sub_path = account_file, .data = "[]" });
+
+    var addr_buf: [64]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+    var app: App = .{ .io = io, .gpa = gpa, .arena = arena, .env = &env, .out = &err_w.writer, .err = &err_w.writer, .ipc_override = addr };
+
+    var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, gpa, .not_signed_in, 0, 2 });
+    errdefer _ = server_task.cancel(io) catch {};
+    const direct = try cmd_session.resolveTarget(&app, .{ .raw_query = "123 456 789", .cli_pass = "secret-pass" });
+    try testing.expect(direct == .ok);
+    try testing.expect(direct.ok.external_device);
+    try testing.expectEqualStrings("123456789", direct.ok.target_id);
+    try testing.expectEqualStrings("secret-pass", direct.ok.password.?);
+    try testing.expectEqualStrings("", err_w.written());
+
+    const alias = try cmd_session.resolveTarget(&app, .{ .raw_query = "linux-host" });
+    try testing.expect(alias == .exit);
+    try testing.expectEqual(Exit.not_signed_in, alias.exit);
+    try server_task.await(io);
+}
+
+test "E2E: terminal retries authentication when an interactive password is supplied" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    var relay_srv = try relay.TestServer.init(io);
+    defer relay_srv.deinit(io);
+
+    const Peer = struct {
+        fn serve(s: *relay.TestServer, task_io: Io, alloc: Allocator) !void {
+            const opts: FakePeerOpts = .{ .target_id = "123456789", .expected_pass = "secret-pass" };
+            try serveEncryptedPeerOnce(s, task_io, alloc, opts);
+            try serveEncryptedPeerOnce(s, task_io, alloc, opts);
+        }
+
+        fn readPassword(app: *App) !?[]const u8 {
+            try app.err.writeAll("asked for device password\n");
+            return "secret-pass";
+        }
+    };
+    var relay_task = try io.concurrent(Peer.serve, .{ &relay_srv, io, gpa });
+    errdefer _ = relay_task.cancel(io) catch {};
+    var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, gpa, .signed_in, relay_srv.port(), 2 });
+    errdefer _ = server_task.cancel(io) catch {};
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var err_w: Io.Writer.Allocating = .init(gpa);
+    defer err_w.deinit();
+    var env: std.process.Environ.Map = .init(arena);
+    var app: App = .{ .io = io, .gpa = gpa, .arena = arena, .env = &env, .out = &err_w.writer, .err = &err_w.writer };
+    var addr_buf: [64]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+
+    const opened = try cmd_session.Session.open(&app, .{
+        .ipc_addr = addr,
+        .target_id = "123456789",
+        .target_alias = "linux-host",
+        .external_device = false,
+        .password = null,
+    }, Peer.readPassword);
+    try testing.expect(opened == .ok);
+    var session = opened.ok;
+    defer session.close();
+    const event = try session.recvEvent(arena);
+    try testing.expect(event == .output);
+    try testing.expectEqualStrings("welcome-term\n", event.output);
+    try testing.expectEqualStrings("authentication failed: invalid password for 123456789\nasked for device password\n", err_w.written());
+    try server_task.await(io);
+    try relay_task.await(io);
 }
 
 test "E2E: exec executes remote commands via encrypted relay, formats JSON, and propagates exit codes" {

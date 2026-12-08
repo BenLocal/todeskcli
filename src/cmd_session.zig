@@ -87,6 +87,8 @@ pub fn resolveTarget(app: *App, opts: ResolveOpts) !TargetResolution {
     const direct_code = isDirectDeviceCode(query);
 
     const cfg = try app.loadConfigBestEffort();
+    const explicit_user = opts.cli_user != null or app.userId(cfg).len != 0;
+    const can_use_device_code = direct_code and !explicit_user;
     const initial_uid_str = opts.cli_user orelse app.resolveUserId(cfg, "");
     if (initial_uid_str.len == 0 and !direct_code) {
         return .{ .exit = app.fail(
@@ -109,14 +111,14 @@ pub fn resolveTarget(app: *App, opts: ResolveOpts) !TargetResolution {
     var target_alias: []const u8 = "";
     var external_device = false;
 
-    if (initial_uid) |uid_hint| {
+    if (initial_uid) |uid_hint| lookup: {
         var client = ipc.Client.connect(app.gpa, app.io, addr) catch |err| {
             return .{ .exit = app.fail(.connect, "cannot reach ToDesk_Service at {s}: {t}", .{ addr, err }) };
         };
         defer client.close();
 
         const auth_info = try client.handshakeAuth(app.arena);
-        const resolved_uid_str = if (opts.cli_user != null or app.userId(cfg).len != 0)
+        const resolved_uid_str = if (explicit_user)
             initial_uid_str
         else
             app.resolveUserId(cfg, auth_info.device_id);
@@ -130,12 +132,20 @@ pub fn resolveTarget(app: *App, opts: ResolveOpts) !TargetResolution {
         try client.sendFrame(req);
 
         const resp = client.recvCenterNotify() catch |err| {
+            if (can_use_device_code and err == error.EndOfStream) {
+                external_device = true;
+                break :lookup;
+            }
             return .{ .exit = app.fail(.connect, "failed reading device list response: {t}", .{err}) };
         };
         defer app.gpa.free(resp);
 
         const devices = proto_device.parseDeviceListResp(app.arena, resp) catch |err| switch (err) {
             error.NotSignedIn => {
+                if (can_use_device_code) {
+                    external_device = true;
+                    break :lookup;
+                }
                 return .{ .exit = app.fail(
                     .not_signed_in,
                     "Center rejected request with code {d} (not signed in or mismatched user_id={d})",
@@ -213,6 +223,26 @@ pub const OpenResult = union(enum) {
     exit: Exit,
 };
 
+fn recvCmdTicketResponse(client: *ipc.Client) ![]u8 {
+    for (0..64) |_| {
+        const frame = try client.recvFrame();
+        if (local.parseCenterNotify(frame)) |notify| {
+            if (notify.msg_id == local.center_msg.cmd_conn_res or local.parseErrorResp(frame) != null) {
+                return frame;
+            }
+            log.debug("skipping Center message {d} while waiting for CMD ticket", .{notify.msg_id});
+        }
+        client.gpa.free(frame);
+    }
+    return error.UnexpectedResponse;
+}
+
+const AuthAttempt = union(enum) {
+    ok: Session,
+    exit: Exit,
+    invalid_password,
+};
+
 pub const Session = struct {
     gpa: Allocator,
     io: Io,
@@ -228,7 +258,24 @@ pub const Session = struct {
     write_lock: Io.Mutex = .init,
     peer_data_prefixed: bool = false,
 
-    pub fn open(app: *App, info: ResolvedTarget) !OpenResult {
+    pub fn open(app: *App, info: ResolvedTarget, retry_password: ?*const fn (*App) anyerror!?[]const u8) !OpenResult {
+        var current = info;
+        var prompt = retry_password;
+        while (true) {
+            switch (try openOnce(app, current)) {
+                .ok => |session| return .{ .ok = session },
+                .exit => |code| return .{ .exit = code },
+                .invalid_password => {
+                    const code = app.fail(.remote, "authentication failed: invalid password for {s}", .{info.target_id});
+                    const read_password = prompt orelse return .{ .exit = code };
+                    current.password = (try read_password(app)) orelse return .{ .exit = code };
+                    prompt = null;
+                },
+            }
+        }
+    }
+
+    fn openOnce(app: *App, info: ResolvedTarget) !AuthAttempt {
         var ticket_client = ipc.Client.connect(app.gpa, app.io, info.ipc_addr) catch |err| {
             return .{ .exit = app.fail(.connect, "cannot reach ToDesk_Service at {s}: {t}", .{ info.ipc_addr, err }) };
         };
@@ -239,7 +286,7 @@ pub const Session = struct {
         defer app.gpa.free(conn_req);
         try ticket_client.sendFrame(conn_req);
 
-        const conn_resp = ticket_client.recvCenterNotify() catch |err| {
+        const conn_resp = recvCmdTicketResponse(&ticket_client) catch |err| {
             return .{ .exit = app.fail(.connect, "failed reading ConnIdReq ticket response: {t}", .{err}) };
         };
         defer app.gpa.free(conn_resp);
@@ -262,23 +309,27 @@ pub const Session = struct {
         var rc = relay.Client.connect(app.gpa, app.io, ticket.relay_host, ticket.relay_port) catch |err| {
             return .{ .exit = app.fail(.connect, "cannot connect to relay {s}:{d}: {t}", .{ ticket.relay_host, ticket.relay_port, err }) };
         };
-        errdefer rc.close();
+        var keep_relay = false;
+        defer if (!keep_relay) rc.close();
 
         rc.handshake(ticket.cer) catch |err| switch (err) {
             error.PeerDisconnected => return .{ .exit = app.fail(.remote, "relay rejected or peer {s} disconnected during handshake", .{info.target_id}) },
             else => return .{ .exit = app.fail(.connect, "relay handshake failed on {s}:{d}: {t}", .{ ticket.relay_host, ticket.relay_port, err }) },
         };
-        errdefer rc.disconnectPeer();
+        defer if (!keep_relay) rc.disconnectPeer();
+        if (rc.relay_fd == 0) {
+            return .{ .exit = app.fail(.connect, "relay did not assign a local connection ID", .{}) };
+        }
 
         log.debug("relay connected host={s}:{d} relay_fd={d} peer_fd={d}", .{
             ticket.relay_host, ticket.relay_port, rc.relay_fd, rc.peer_fd,
         });
 
         var master_key = try crypto_ss.masterKeyForAuth(app.gpa, info.password orelse "", info.target_id);
-        errdefer std.crypto.secureZero(u8, &master_key);
+        defer std.crypto.secureZero(u8, &master_key);
 
         const auth_plain = try proto_term.encodeClientAuthRequest(app.gpa, .{
-            .peer_fd = rc.peer_fd,
+            .relay_fd = rc.relay_fd,
             .client_device_id = auth_info.device_id,
             .password = info.password orelse "",
         });
@@ -360,6 +411,7 @@ pub const Session = struct {
                             if (ar.session_key.len != 0) {
                                 master_key = crypto_ss.evpBytesToKey(key_cstr);
                             }
+                            keep_relay = true;
                             return .{ .ok = .{
                                 .gpa = app.gpa,
                                 .io = app.io,
@@ -374,7 +426,7 @@ pub const Session = struct {
                                 .support_raw_terminal = ar.support_raw_terminal,
                             } };
                         },
-                        .invalid_password => return .{ .exit = app.fail(.remote, "authentication failed: invalid password for {s}", .{info.target_id}) },
+                        .invalid_password => return .invalid_password,
                         .access_denied, .access_denied_2 => return .{ .exit = app.fail(.remote, "authentication failed: access denied by {s}", .{info.target_id}) },
                         .version_mismatch => return .{ .exit = app.fail(.remote, "authentication failed: protocol version mismatch", .{}) },
                         _ => return .{ .exit = app.fail(.remote, "authentication failed with status {d}", .{@backingInt(ar.status)}) },
@@ -406,7 +458,7 @@ pub const Session = struct {
         try s.write_lock.lock(s.io);
         defer s.write_lock.unlock(s.io);
         if (s.peer_data_prefixed) {
-            try s.relay_client.sendPrefixedPeerFrame(.peer_data, enc);
+            try s.relay_client.sendPrefixedPeerFrame(.peer_data, s.relay_client.peer_fd, enc);
         } else {
             try s.relay_client.sendPeerData(enc);
         }
@@ -433,7 +485,7 @@ pub const Session = struct {
     pub fn sendHeartbeat(s: *Session) !void {
         try s.write_lock.lock(s.io);
         defer s.write_lock.unlock(s.io);
-        try s.relay_client.sendHeartbeat();
+        try s.relay_client.sendHeartbeat(s.relay_client.relay_fd);
     }
 
     /// Reads the next peer output event, ignoring heartbeats and empty control frames.

@@ -44,6 +44,11 @@ fn printClassicHelp(err_w: *Io.Writer, esc: u8) void {
     err_w.flush() catch {};
 }
 
+fn promptDevicePassword(app: *App) !?[]const u8 {
+    const password = try tty.readPassword(app.arena, app.io, app.err, "Device password (Enter to cancel): ");
+    return if (password.len == 0) null else password;
+}
+
 const usage_text =
     \\Usage: todeskcli terminal DEVICE [SESSION_ID] [OPTIONS]
     \\
@@ -169,7 +174,10 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
         .exit => |code| return code,
     };
 
-    var session = switch (try cmd_session.Session.open(app, resolved_target)) {
+    const stdin = Io.File.stdin();
+    const is_tty = stdin.isTty(app.io) catch false;
+    const retry_password = if (is_tty and cli_pass == null and !pass_stdin) &promptDevicePassword else null;
+    var session = switch (try cmd_session.Session.open(app, resolved_target, retry_password)) {
         .ok => |s| s,
         .exit => |code| return code,
     };
@@ -180,8 +188,6 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     }
 
     tty.initConsole();
-    const stdin = Io.File.stdin();
-    const is_tty = stdin.isTty(app.io) catch false;
     const use_raw = is_tty and session.support_raw_terminal;
     var raw_tty: ?tty.Raw = if (use_raw) (tty.Raw.enter(stdin.handle) catch null) else null;
     defer if (raw_tty) |r| r.restore();
@@ -200,6 +206,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             } else {
                 try app.err.print("connected to {s} (classic cmd; detach with {s}.)\n", .{ session.target_id, esc_str });
             }
+            try app.err.writeAll("Type a command and press Enter.\n");
         }
         try app.err.flush();
     }

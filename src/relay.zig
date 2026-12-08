@@ -145,24 +145,24 @@ pub const Client = struct {
         try c.sendFrame(.forward_msg, msg);
     }
 
-    pub fn sendHeartbeat(c: *Client) !void {
-        const msg = try forward.encodeForwardConnect(c.gpa, c.peer_fd);
+    pub fn sendHeartbeat(c: *Client, fd: u64) !void {
+        const msg = try forward.encodeForwardConnect(c.gpa, fd);
         defer c.gpa.free(msg);
         try c.sendFrame(.forward_break, msg);
     }
 
-    /// Sends a peer frame (`0x65`/`0x66`) prefixed with big-endian `u32(peer_fd)`.
-    pub fn sendPrefixedPeerFrame(c: *Client, msg_type: MsgType, encrypted_payload: []const u8) !void {
+    /// Sends a frame prefixed with a big-endian relay connection ID.
+    pub fn sendPrefixedPeerFrame(c: *Client, msg_type: MsgType, fd: u64, encrypted_payload: []const u8) !void {
         if (encrypted_payload.len > max_frame_len - 4) return error.FrameTooLarge;
         const body = try c.gpa.alloc(u8, 4 + encrypted_payload.len);
         defer c.gpa.free(body);
-        std.mem.writeInt(u32, body[0..4], @truncate(c.peer_fd), .big);
+        std.mem.writeInt(u32, body[0..4], @truncate(fd), .big);
         @memcpy(body[4..], encrypted_payload);
         try c.sendFrame(msg_type, body);
     }
 
     pub fn sendPeerAuth(c: *Client, encrypted_payload: []const u8) !void {
-        return c.sendPrefixedPeerFrame(.peer_auth, encrypted_payload);
+        return c.sendPrefixedPeerFrame(.peer_auth, c.relay_fd, encrypted_payload);
     }
 
     pub fn sendPeerData(c: *Client, encrypted_payload: []const u8) !void {

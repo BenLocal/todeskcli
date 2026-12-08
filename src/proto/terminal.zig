@@ -121,7 +121,7 @@ pub const AuthStatus = enum(u32) {
 };
 
 pub const AuthRequest = struct {
-    peer_fd: u64 = 0,
+    relay_fd: u64 = 0,
     client_version: []const u8 = "5.5.0.0",
     client_device_id: []const u8 = "",
     password: []const u8 = "",
@@ -248,7 +248,7 @@ pub fn encodeClientAuthRequest(gpa: Allocator, req: AuthRequest) Allocator.Error
     var ar: wire.Builder = .init(gpa);
     defer ar.deinit();
 
-    const fd_be: u32 = @byteSwap(@as(u32, @truncate(req.peer_fd)));
+    const fd_be: u32 = @byteSwap(@as(u32, @truncate(req.relay_fd)));
     if (fd_be != 0) try ar.int(1, fd_be);
     if (req.client_version.len != 0) try ar.bytes(2, req.client_version);
     if (req.client_device_id.len != 0) try ar.bytes(3, req.client_device_id);
@@ -702,7 +702,7 @@ test "encodeClientAuthRequest, encodeClientCmdText, and parseHostToClient round-
     const arena = arena_state.allocator();
 
     const auth_c2h = try encodeClientAuthRequest(testing.allocator, .{
-        .peer_fd = 1,
+        .relay_fd = 1,
         .client_device_id = "111222333",
         .password = "pw-test",
     });
