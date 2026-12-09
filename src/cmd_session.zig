@@ -30,6 +30,7 @@ pub const ResolveOpts = struct {
     team_id: i32 = 0,
     cli_pass: ?[]const u8 = null,
     pass_stdin: bool = false,
+    prompt_password: bool = true,
 };
 
 /// Parses shared `--user`, `--team`, `-p`/`--password`, `--password-stdin` flags.
@@ -134,7 +135,8 @@ pub fn resolveTarget(app: *App, opts: ResolveOpts) !TargetResolution {
     var target_alias: []const u8 = "";
     var external_device = false;
 
-    if (initial_uid) |uid_hint| lookup: {
+    const skip_account_lookup = can_use_device_code and password != null and opts.team_id == 0;
+    if (if (skip_account_lookup) null else initial_uid) |uid_hint| lookup: {
         var client = ipc.Client.connect(app.gpa, app.io, addr) catch |err| {
             return .{ .exit = app.fail(.connect, "cannot reach ToDesk_Service at {s}: {t}", .{ addr, err }) };
         };
@@ -191,7 +193,7 @@ pub fn resolveTarget(app: *App, opts: ResolveOpts) !TargetResolution {
         external_device = true;
     }
 
-    if (password == null and external_device) {
+    if (password == null and external_device and opts.prompt_password) {
         password = try resolvePassword(app, null, false, true);
     }
 

@@ -771,13 +771,23 @@ test "E2E: terminal uses a device code if Center rejects the discovered account"
 
     var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, gpa, .not_signed_in, 0, 2 });
     errdefer _ = server_task.cancel(io) catch {};
-    const direct = try cmd_session.resolveTarget(&app, .{ .raw_query = "123 456 789", .cli_pass = "secret-pass" });
-    try testing.expect(direct == .ok);
-    try testing.expect(direct.ok.external_device);
-    try testing.expectEqualStrings("123456789", direct.ok.target_id);
-    try testing.expectEqualStrings("secret-pass", direct.ok.password.?);
+
+    // Direct 9-digit device code with an explicit password skips the redundant IPC lookup (0 connections).
+    const direct_with_pass = try cmd_session.resolveTarget(&app, .{ .raw_query = "123 456 789", .cli_pass = "secret-pass" });
+    try testing.expect(direct_with_pass == .ok);
+    try testing.expect(direct_with_pass.ok.external_device);
+    try testing.expectEqualStrings("123456789", direct_with_pass.ok.target_id);
+    try testing.expectEqualStrings("secret-pass", direct_with_pass.ok.password.?);
     try testing.expectEqualStrings("", err_w.written());
 
+    // Without an explicit password, resolveTarget queries IPC (conn 1) and still falls back on 10027.
+    const direct_no_pass = try cmd_session.resolveTarget(&app, .{ .raw_query = "123 456 789", .prompt_password = false });
+    try testing.expect(direct_no_pass == .ok);
+    try testing.expect(direct_no_pass.ok.external_device);
+    try testing.expectEqualStrings("123456789", direct_no_pass.ok.target_id);
+    try testing.expect(direct_no_pass.ok.password == null);
+
+    // Non-9-digit alias still queries IPC (conn 2) and fails when Center rejects with 10027.
     const alias = try cmd_session.resolveTarget(&app, .{ .raw_query = "linux-host" });
     try testing.expect(alias == .exit);
     try testing.expectEqual(Exit.not_signed_in, alias.exit);

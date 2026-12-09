@@ -726,7 +726,12 @@ test "prop(7f366a9): resolveTarget decision table for 9-digit fallback vs explic
         defer err_w.deinit();
         var app: App = .{ .io = io, .gpa = testing.allocator, .arena = arena, .env = &env, .out = &out_w.writer, .err = &err_w.writer, .ipc_override = addr };
 
-        const res = try cmd_session.resolveTarget(&app, .{ .raw_query = sc.query, .cli_user = sc.explicit_user, .cli_pass = "pw" });
+        const res = try cmd_session.resolveTarget(&app, .{
+            .raw_query = sc.query,
+            .cli_user = sc.explicit_user,
+            .cli_pass = null,
+            .prompt_password = false,
+        });
         try task.await(io);
         if (sc.want_ok_external) |ext| {
             try testing.expect(res == .ok);
@@ -736,6 +741,39 @@ test "prop(7f366a9): resolveTarget decision table for 9-digit fallback vs explic
             try testing.expectEqual(sc.want_exit.?, res.exit);
         }
     }
+
+    // With an explicit password and no explicit user/team, a 9-digit device code must skip IPC completely.
+    var tmp_skip = testing.tmpDir(.{});
+    defer tmp_skip.cleanup();
+    var arena_skip_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_skip_state.deinit();
+    const arena_skip = arena_skip_state.allocator();
+    const root_skip = try tmp_skip.dir.realPathFileAlloc(io, ".", arena_skip);
+    var env_skip: std.process.Environ.Map = .init(arena_skip);
+    try env_skip.put("HOME", root_skip);
+    try env_skip.put("TODESKCLI_CONFIG", "/nonexistent/cfg.json");
+    var out_skip: Io.Writer.Allocating = .init(testing.allocator);
+    defer out_skip.deinit();
+    var err_skip: Io.Writer.Allocating = .init(testing.allocator);
+    defer err_skip.deinit();
+    var app_skip: App = .{
+        .io = io,
+        .gpa = testing.allocator,
+        .arena = arena_skip,
+        .env = &env_skip,
+        .out = &out_skip.writer,
+        .err = &err_skip.writer,
+        .ipc_override = "127.0.0.1:1",
+    };
+    const skipped = try cmd_session.resolveTarget(&app_skip, .{
+        .raw_query = "123 456 789",
+        .cli_user = null,
+        .cli_pass = "pw",
+    });
+    try testing.expect(skipped == .ok);
+    try testing.expect(skipped.ok.external_device);
+    try testing.expectEqualStrings("123456789", skipped.ok.target_id);
+    try testing.expectEqualStrings("pw", skipped.ok.password.?);
 }
 
 test "prop(d3e8ae0): processClassicLine algebraic oracle and LineSplitter chunk-split invariance" {

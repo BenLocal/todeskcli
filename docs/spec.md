@@ -23,7 +23,7 @@
 | --- | --- | --- | --- |
 | 原路线 A | 纯本地 IPC | 仅够控制面 | 实测 GUI 开启 `0.0.0.0:20000` 端口映射时，监听套接字（`fd=181`）、中继 TCP（`61.241.139.21:443/8081/23908`）与 ICE UDP 均在 `ToDesk` GUI 进程，不在 `ToDesk_Service` |
 | 原路线 A+ | IPC 控制面 + `std.DynLib` 加载 `libzrtc.so` | **No-Go** | ① `/tmp/todeskipc` 实为 `libzrtc.so` 的 Chromium Mojo IPC（音视频共享内存），非控制面；② `libzrtc.so` 无 C API，暴露无头文件的 `libc++` ABI（`std::__1::basic_string`、`zuler::SharedPtr`、虚表及未知 `zuler::CONFIG`/`ADAPTERCONFIG` 布局），C++ shim 极脆 |
-| **选定路线 B-WebRTC** | **`127.0.0.1:35600` 控制面 + `libdatachannel` / `forward.proto` 数据面** | **Go（分阶段交付）** | ① `127.0.0.1:35600` 明文 TCP+protobuf 帧已实测打通且支持与 GUI 并发；② 端口映射返回 `licode_config`（Erizo `EIO=3` + WebRTC DataChannel）及 `forward.proto` 中继字段；③ M1 控制面可不依赖 C/C++ 库独立交付 |
+| **选定路线 B-WebRTC** | **`127.0.0.1:35600` 控制面 + `libdatachannel` / `forward.proto` 数据面** | **Go（分阶段交付）** | ① `127.0.0.1:35600` 明文 TCP+protobuf 帧已实测打通（注意：Linux 5.2.4.0 服务端仅维护单个 CLocalClient 槽位，GUI 常驻时接入会触发其断开重连，建议仅运行 ToDesk_Service）；② 端口映射返回 `licode_config`（Erizo `EIO=3` + WebRTC DataChannel）及 `forward.proto` 中继字段；③ M1 控制面可不依赖 C/C++ 库独立交付 |
 
 ### 1.3 非目标（Non-Goals）
 
@@ -171,7 +171,7 @@ Host office-pc
 - 传输：纯明文 TCP，无 TLS、无魔数；
 - 帧结构：`uint32_le(payload_len) + protobuf(LocalClientToServer | LocalServerToClient)`；
 - 长度上限：单帧 `payload_len` 上限 **16 MiB**，超限视为协议错误并断开连接（退出码 `5`）；
-- 并发安全：M0 Gate 1 已实测验证第二客户端并发连入 `127.0.0.1:35600` **不会**踢掉正在运行的官方 `ToDesk` GUI 及其活动端口映射隧道。
+- 并发安全：Linux `5.2.4.0` 实测确认，`ToDesk_Service` 的 `CNetService::SetLocalClient` 只维护单个 `CLocalClient*` 槽位；`todeskcli` 以 `LocalAuthReq(1, 2)`（`USER_SERVICE`）接入时会断开正在运行的 `ToDesk` GUI 连接，GUI 随后自动重连并在登录态刷新期间可能把主窗口拉到前台。无弹窗使用时应退出托盘 GUI 仅保留 `ToDesk_Service`；同时当目标为 9 位设备码且已提供密码（未显式指定 `--user`/`user_id`、`team_id=0`）时，CLI 跳过前置设备列表 IPC 查询，仅在取票阶段连接一次 `ToDesk_Service`。
 
 ### 5.2 握手与登录态绑定（含 Gate P1）
 
@@ -491,3 +491,4 @@ M3 **不预设必做**，仅在同时满足以下条件时启动：
 | 2026-12-07 | `5.5.0.0`（macOS） | 实测确认 macOS 同样监听 `127.0.0.1:35600`；握手新增第 4 帧空推送 `field 10`；确认 `LocalServerToClient` `field 1`（`LocalAuthRsp`→`CenterConnStatus`→`field 3` 为本机 `device_id`）及 `field 26`（`LocalCenterMessageNotify`: `1=msg_id, 2=sub_type, 3=payload, 4=flag`） |
 | 2026-12-07 | `5.5.0.0` → `5.4.1.0` | 实机验证 `ConnIdReq(0x801)` → TCP 中继 `ForwardConnect` → SIP004 per-packet `xchacha20-ietf-poly1305` `AuthRequest`/`AuthResult`（`mtype=102`, `f12` 128B `session_key` 重置密钥，`status=3` 明文拒绝）；明确 `AuthResult` 字段 `f3=host_name, f4=host_version, f6=host_os` |
 | 2026-12-08 | `5.5.0.0`（macOS） | 实测确认 `msg_id=224` 使用子信封 `{ 1: sub_op, 2: inner }`（`20`=连接票据或 Center 错误如 `30043` 同账号限制、`50001` 限流；`20041`=`PortMappingRuleListRes` 仅读 `field 5` 规则；`20042`=规则变更结果）及 `field 172` 须携带 `userid`；确认 `mtype=101` 默认无 `4B` 前缀且 `CmdPacket` proto3 默认 `packet_type=0` 省略 |
+| 2026-12-09 | `5.2.4.0`（Linux） | 反汇编确认 `ToDesk_Service` 的 `CNetService::SetLocalClient` 对 `USER_SERVICE(2)` 仅保留单槽位（接入会断开 `ToDesk` GUI 触发重连弹窗）；CLI 对已传密码的 9 位直连设备码跳过多余的 `LocalGetDeviceListReq` IPC 查询 |
