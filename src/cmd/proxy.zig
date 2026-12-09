@@ -6,10 +6,7 @@ const App = app_mod.App;
 const Exit = app_mod.Exit;
 const eql = app_mod.eql;
 const isFlag = app_mod.isFlag;
-const cmd_session = @import("../cmd_session.zig");
 const ipc = @import("../ipc.zig");
-const local = @import("../proto/local.zig");
-const proto_device = @import("../proto/device.zig");
 const target = @import("../target.zig");
 const tools_portmap = @import("../tools/portmap.zig");
 
@@ -64,51 +61,25 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     if (port == 0) return app.fail(.usage, "target port must be 1..65535", .{});
 
     const cfg = try app.loadConfigBestEffort();
-    const backend = try tools_portmap.resolveBackend(app, cfg.transport);
+    const backend = switch (tools_portmap.resolveBackend(app, cfg.transport)) {
+        .ok => |b| b,
+        .exit => |code| return code,
+    };
     const addr = app.ipcAddr(cfg);
-    const norm = try cmd_session.normalizeDeviceQuery(app.arena, raw_dev);
+    const norm = try target.normalizeDeviceQuery(app.arena, raw_dev);
 
-    const target_id = if (cmd_session.isDirectDeviceCode(norm))
+    const target_id = if (target.isDirectDeviceCode(norm))
         norm
     else blk: {
-        for (cfg.aliases) |al| {
-            if (std.ascii.eqlIgnoreCase(al.name, norm)) {
-                const mapped = try cmd_session.normalizeDeviceQuery(app.arena, al.device_id);
-                if (cmd_session.isDirectDeviceCode(mapped)) break :blk mapped;
-            }
-        }
         var client = ipc.Client.connect(app.gpa, app.io, addr) catch |err| {
             return app.fail(.connect, "cannot reach ToDesk_Service at {s}: {t}", .{ addr, err });
         };
         defer client.close();
         const auth_info = try client.handshakeAuth(app.arena);
         const user_id = cli_user orelse app.resolveUserId(cfg, auth_info.device_id);
-        if (user_id.len == 0) {
-            return app.fail(.usage, "resolving device alias '{s}' requires --user USER_ID or a 9-digit device code", .{raw_dev});
-        }
-        const uid = std.fmt.parseInt(u64, user_id, 10) catch {
-            return app.fail(.usage, "invalid numeric user id: {s}", .{user_id});
-        };
-        const req = try proto_device.encodeGetDeviceListReq(app.gpa, uid, 0, 0, 0);
-        defer app.gpa.free(req);
-        try client.sendFrame(req);
-        const resp = client.recvCenterNotify() catch |err| {
-            return app.fail(.connect, "failed reading device list response: {t}", .{err});
-        };
-        defer app.gpa.free(resp);
-        const devices = proto_device.parseDeviceListResp(app.arena, resp) catch |err| switch (err) {
-            error.NotSignedIn => return app.fail(.not_signed_in, "ToDesk_Service not signed in (code {d})", .{local.center_code.not_signed_in}),
-            error.RemoteError => {
-                if (local.parseErrorResp(resp)) |e| return app.fail(.remote, "remote error code {d}: {s}", .{ e.code, e.message });
-                return app.fail(.remote, "remote error", .{});
-            },
-            else => return app.fail(.other, "cannot parse device list response: {t}", .{err}),
-        };
-        break :blk switch (try target.resolveDevice(app.arena, devices, cfg.aliases, norm)) {
-            .not_found => return app.fail(.no_device, "device not found: {s}", .{raw_dev}),
-            .offline => |d| return app.fail(.no_device, "device is offline: {s} ({s})", .{ d.id, if (d.alias.len != 0) d.alias else "-" }),
-            .ambiguous => return app.fail(.usage, "ambiguous device '{s}'", .{raw_dev}),
-            .matched => |d| d.id,
+        break :blk switch (try target.resolveAccountDeviceId(app, cfg, &client, user_id, raw_dev, false)) {
+            .ok => |id| id,
+            .exit => |code| return code,
         };
     };
 

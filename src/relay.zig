@@ -6,6 +6,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const net = std.Io.net;
+const ipc = @import("ipc.zig");
 const wire = @import("wire.zig");
 const forward = @import("proto/forward.zig");
 
@@ -53,11 +54,15 @@ pub const Client = struct {
     stream: net.Stream,
     relay_fd: u64 = 0,
     peer_fd: u64 = 0,
+    rx_buf: [32768]u8 = undefined,
+    rx_head: usize = 0,
+    rx_tail: usize = 0,
 
     pub fn connect(gpa: Allocator, io: Io, host: []const u8, port: u16) !Client {
         if (host.len == 0 or port == 0) return error.InvalidAddress;
         const addr = net.IpAddress.parse(host, port) catch return error.InvalidAddress;
         const stream = try addr.connect(io, .{ .mode = .stream });
+        ipc.setTcpNoDelay(stream);
         return .{
             .io = io,
             .gpa = gpa,
@@ -73,29 +78,74 @@ pub const Client = struct {
         c.stream.shutdown(c.io, .both) catch {};
     }
 
-    pub fn sendFrame(c: *Client, msg_type: MsgType, body: []const u8) !void {
-        if (body.len > max_frame_len) return error.FrameTooLarge;
+    /// Sends a single frame assembled from `parts` with zero heap allocations.
+    pub fn sendFrameParts(c: *Client, msg_type: MsgType, parts: []const []const u8) !void {
+        var body_len: usize = 0;
+        for (parts) |p| {
+            if (p.len > max_frame_len - body_len) return error.FrameTooLarge;
+            body_len += p.len;
+        }
         var hdr: [5]u8 = undefined;
-        std.mem.writeInt(u32, hdr[0..4], @intCast(1 + body.len), .big);
+        std.mem.writeInt(u32, hdr[0..4], @intCast(1 + body_len), .big);
         hdr[4] = @backingInt(msg_type);
 
-        var wbuf: [4096]u8 = undefined;
+        var wbuf: [16384]u8 = undefined;
         var w = c.stream.writer(c.io, &wbuf);
         w.interface.writeAll(&hdr) catch return w.err orelse error.WriteFailed;
-        if (body.len > 0) {
-            w.interface.writeAll(body) catch return w.err orelse error.WriteFailed;
+        for (parts) |p| {
+            if (p.len > 0) w.interface.writeAll(p) catch return w.err orelse error.WriteFailed;
         }
         w.interface.flush() catch return w.err orelse error.WriteFailed;
     }
 
-    /// Reads one `uint32_be(1 + len) + u8(type) + body` frame unbuffered; caller owns `frame.body`.
-    pub fn recvFrame(c: *Client) !Frame {
+    pub fn sendFrame(c: *Client, msg_type: MsgType, body: []const u8) !void {
+        return c.sendFrameParts(msg_type, &.{body});
+    }
+
+    fn readExact(c: *Client, out: []u8) !void {
+        var pos: usize = 0;
+        const avail = c.rx_tail - c.rx_head;
+        if (avail > 0) {
+            const take = @min(avail, out.len);
+            @memcpy(out[0..take], c.rx_buf[c.rx_head..][0..take]);
+            c.rx_head += take;
+            pos += take;
+            if (pos == out.len) return;
+        }
+        c.rx_head = 0;
+        c.rx_tail = 0;
+
         var r = c.stream.reader(c.io, &.{});
+        const rem = out.len - pos;
+        if (rem >= c.rx_buf.len) {
+            r.interface.readSliceAll(out[pos..]) catch |err| switch (err) {
+                error.EndOfStream => return error.EndOfStream,
+                error.ReadFailed => return r.err orelse error.ReadFailed,
+            };
+            return;
+        }
+        while (pos < out.len) {
+            var iov: [1][]u8 = .{&c.rx_buf};
+            const n = r.interface.readVec(&iov) catch |err| switch (err) {
+                error.EndOfStream => return error.EndOfStream,
+                error.ReadFailed => return r.err orelse error.ReadFailed,
+            };
+            if (n == 0) continue;
+            const take = @min(n, out.len - pos);
+            @memcpy(out[pos..][0..take], c.rx_buf[0..take]);
+            pos += take;
+            if (take < n) {
+                c.rx_head = take;
+                c.rx_tail = n;
+                return;
+            }
+        }
+    }
+
+    /// Reads one `uint32_be(1 + len) + u8(type) + body` frame; caller owns `frame.body`.
+    pub fn recvFrame(c: *Client) !Frame {
         var hdr: [5]u8 = undefined;
-        r.interface.readSliceAll(&hdr) catch |err| switch (err) {
-            error.EndOfStream => return error.EndOfStream,
-            error.ReadFailed => return r.err orelse error.ReadFailed,
-        };
+        try c.readExact(&hdr);
         const total = std.mem.readInt(u32, hdr[0..4], .big);
         if (total == 0) return error.ProtocolError;
         const body_len = total - 1;
@@ -103,12 +153,7 @@ pub const Client = struct {
 
         const body = try c.gpa.alloc(u8, body_len);
         errdefer c.gpa.free(body);
-        if (body_len > 0) {
-            r.interface.readSliceAll(body) catch |err| switch (err) {
-                error.EndOfStream => return error.EndOfStream,
-                error.ReadFailed => return r.err orelse error.ReadFailed,
-            };
-        }
+        if (body_len > 0) try c.readExact(body);
         return .{
             .msg_type = @fromBackingInt(@intCast(hdr[4])),
             .body = body,
@@ -140,6 +185,11 @@ pub const Client = struct {
     }
 
     pub fn sendPayload(c: *Client, payload: []const u8, flag: u64) !void {
+        if (flag == 0) {
+            var prefix_buf: [24]u8 = undefined;
+            const prefix = forward.encodeForwardMsgPrefix(&prefix_buf, c.peer_fd, payload.len);
+            return c.sendFrameParts(.forward_msg, &.{ prefix, payload });
+        }
         const msg = try forward.encodeForwardMsg(c.gpa, c.peer_fd, payload, flag);
         defer c.gpa.free(msg);
         try c.sendFrame(.forward_msg, msg);
@@ -151,14 +201,12 @@ pub const Client = struct {
         try c.sendFrame(.forward_break, msg);
     }
 
-    /// Sends a frame prefixed with a big-endian relay connection ID.
+    /// Sends a frame prefixed with a 32-bit big-endian relay connection ID (zero heap allocs).
     pub fn sendPrefixedPeerFrame(c: *Client, msg_type: MsgType, fd: u64, encrypted_payload: []const u8) !void {
-        if (encrypted_payload.len > max_frame_len - 4) return error.FrameTooLarge;
-        const body = try c.gpa.alloc(u8, 4 + encrypted_payload.len);
-        defer c.gpa.free(body);
-        std.mem.writeInt(u32, body[0..4], @truncate(fd), .big);
-        @memcpy(body[4..], encrypted_payload);
-        try c.sendFrame(msg_type, body);
+        if (fd > std.math.maxInt(u32)) return error.ProtocolError;
+        var prefix: [4]u8 = undefined;
+        std.mem.writeInt(u32, &prefix, @intCast(fd), .big);
+        return c.sendFrameParts(msg_type, &.{ &prefix, encrypted_payload });
     }
 
     pub fn sendPeerAuth(c: *Client, encrypted_payload: []const u8) !void {
@@ -227,31 +275,6 @@ pub const TestServer = struct {
         errdefer gpa.free(body);
         if (body.len > 0) try r.interface.readSliceAll(body);
         return .{ .msg_type = @fromBackingInt(@intCast(hdr[4])), .body = body };
-    }
-
-    /// Serves one client handshake (`Forward` -> `ForwardFd(42)` + `ForwardConnect(1)`),
-    /// waits until peer disconnects cleanly.
-    pub fn serveOnce(t: *TestServer, io: Io, gpa: Allocator) !void {
-        const conn = try t.srv.accept(io);
-        defer conn.close(io);
-
-        const auth = try readFrame(gpa, conn, io);
-        defer auth.deinit(gpa);
-        if (auth.msg_type != .forward or wire.blob(auth.body, 1) == null) return error.ProtocolError;
-
-        const fd_body = try forward.encodeForwardConnect(gpa, 42);
-        defer gpa.free(fd_body);
-        try writeFrame(conn, io, .forward_fd, fd_body);
-
-        const peer_body = try forward.encodeForwardConnect(gpa, 1);
-        defer gpa.free(peer_body);
-        try writeFrame(conn, io, .forward_connect, peer_body);
-
-        while (true) {
-            const f = readFrame(gpa, conn, io) catch break;
-            defer f.deinit(gpa);
-            if (f.msg_type == .forward_disconn) break;
-        }
     }
 };
 

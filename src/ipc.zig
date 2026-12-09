@@ -2,6 +2,7 @@
 //! Local TCP IPC client for ToDesk_Service (127.0.0.1:35600, spec §5).
 //! Framing: uint32_le(payload_len) + protobuf(LocalClientToServer / LocalServerToClient).
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const net = std.Io.net;
@@ -19,6 +20,17 @@ pub const Error = error{
     UnexpectedResponse,
 };
 
+pub fn setTcpNoDelay(stream: net.Stream) void {
+    if (builtin.os.tag == .windows) return;
+    const on: c_int = 1;
+    std.posix.setsockopt(
+        stream.socket.handle,
+        std.posix.IPPROTO.TCP,
+        std.posix.TCP.NODELAY,
+        std.mem.asBytes(&on),
+    ) catch {};
+}
+
 /// Parses `IPv4:PORT` or `[IPv6]:PORT`.
 pub fn parseHostPort(addr_str: []const u8) Error!net.IpAddress {
     if (addr_str.len == 0) return error.InvalidAddress;
@@ -32,6 +44,7 @@ pub fn parseHostPort(addr_str: []const u8) Error!net.IpAddress {
     }
     const colon = std.mem.lastIndexOfScalar(u8, addr_str, ':') orelse return error.InvalidAddress;
     const host = addr_str[0..colon];
+    if (std.mem.indexOfScalar(u8, host, ':') != null) return error.InvalidAddress;
     const port_str = addr_str[colon + 1 ..];
     const port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidAddress;
     return net.IpAddress.parse(host, port) catch return error.InvalidAddress;
@@ -41,10 +54,14 @@ pub const Client = struct {
     io: Io,
     gpa: Allocator,
     stream: net.Stream,
+    rx_buf: [16384]u8 = undefined,
+    rx_head: usize = 0,
+    rx_tail: usize = 0,
 
     pub fn connect(gpa: Allocator, io: Io, addr_str: []const u8) !Client {
         const addr = try parseHostPort(addr_str);
         const stream = try addr.connect(io, .{ .mode = .stream });
+        setTcpNoDelay(stream);
         return .{
             .io = io,
             .gpa = gpa,
@@ -69,26 +86,56 @@ pub const Client = struct {
         w.interface.flush() catch return w.err orelse error.WriteFailed;
     }
 
+    fn readExact(c: *Client, out: []u8) !void {
+        var pos: usize = 0;
+        const avail = c.rx_tail - c.rx_head;
+        if (avail > 0) {
+            const take = @min(avail, out.len);
+            @memcpy(out[0..take], c.rx_buf[c.rx_head..][0..take]);
+            c.rx_head += take;
+            pos += take;
+            if (pos == out.len) return;
+        }
+        c.rx_head = 0;
+        c.rx_tail = 0;
+
+        var r = c.stream.reader(c.io, &.{});
+        const rem = out.len - pos;
+        if (rem >= c.rx_buf.len) {
+            r.interface.readSliceAll(out[pos..]) catch |err| switch (err) {
+                error.EndOfStream => return error.EndOfStream,
+                error.ReadFailed => return r.err orelse error.ReadFailed,
+            };
+            return;
+        }
+        while (pos < out.len) {
+            var iov: [1][]u8 = .{&c.rx_buf};
+            const n = r.interface.readVec(&iov) catch |err| switch (err) {
+                error.EndOfStream => return error.EndOfStream,
+                error.ReadFailed => return r.err orelse error.ReadFailed,
+            };
+            if (n == 0) continue;
+            const take = @min(n, out.len - pos);
+            @memcpy(out[pos..][0..take], c.rx_buf[0..take]);
+            pos += take;
+            if (take < n) {
+                c.rx_head = take;
+                c.rx_tail = n;
+                return;
+            }
+        }
+    }
+
     /// Reads one `uint32_le(len) + payload` frame; caller owns returned slice via `c.gpa`.
     pub fn recvFrame(c: *Client) ![]u8 {
-        var r = c.stream.reader(c.io, &.{});
-
         var len_buf: [4]u8 = undefined;
-        r.interface.readSliceAll(&len_buf) catch |err| switch (err) {
-            error.EndOfStream => return error.EndOfStream,
-            error.ReadFailed => return r.err orelse error.ReadFailed,
-        };
+        try c.readExact(&len_buf);
         const len = std.mem.readInt(u32, &len_buf, .little);
         if (len > max_frame_len) return error.FrameTooLarge;
 
         const out = try c.gpa.alloc(u8, len);
         errdefer c.gpa.free(out);
-        if (len > 0) {
-            r.interface.readSliceAll(out) catch |err| switch (err) {
-                error.EndOfStream => return error.EndOfStream,
-                error.ReadFailed => return r.err orelse error.ReadFailed,
-            };
-        }
+        if (len > 0) try c.readExact(out);
         return out;
     }
 
@@ -112,17 +159,25 @@ pub const Client = struct {
         return error.UnexpectedResponse;
     }
 
+    /// Reads up to 64 frames until `matchFn(ctx, frame)` returns true, freeing skipped frames.
+    pub fn recvMatching(c: *Client, ctx: anytype, comptime matchFn: fn (@TypeOf(ctx), []const u8) bool) ![]u8 {
+        for (0..64) |_| {
+            const frame = try c.recvFrame();
+            if (matchFn(ctx, frame)) return frame;
+            c.gpa.free(frame);
+        }
+        return error.UnexpectedResponse;
+    }
+
+    fn isCenterNotify(_: void, frame: []const u8) bool {
+        return wire.hasField(frame, &.{local.server_field.center_notify});
+    }
+
     /// Reads the next `LocalCenterMessageNotify` (field 26) response frame, skipping any
     /// unsolicited server push frames (such as ABTest field 31, sync field 10, field 89, etc.).
     /// Caller owns the returned slice.
     pub fn recvCenterNotify(c: *Client) ![]u8 {
-        const max_skip = 64;
-        for (0..max_skip) |_| {
-            const frame = try c.recvFrame();
-            if (wire.hasField(frame, &.{local.server_field.center_notify})) return frame;
-            c.gpa.free(frame);
-        }
-        return error.UnexpectedResponse;
+        return c.recvMatching({}, isCenterNotify);
     }
 
     /// Sends `LocalAuthReq(1, 2)` and reads up to `expected_frames` raw frames (for `debug ipc-probe`).
@@ -150,12 +205,6 @@ pub const Client = struct {
     pub fn freeFrames(c: *Client, frames: [][]u8) void {
         for (frames) |f| c.gpa.free(f);
         c.gpa.free(frames);
-    }
-
-    pub fn sendHeartbeat(c: *Client) !void {
-        const hb = try local.encodeHeartbeat(c.gpa);
-        defer c.gpa.free(hb);
-        try c.sendFrame(hb);
     }
 };
 
@@ -210,9 +259,9 @@ test "ipc Client rejects oversized sendFrame and handles loopback roundtrip" {
     var client = try Client.connect(testing.allocator, io, addr_str);
     defer client.close();
 
-    // Oversized frame rejection
-    const big = try testing.allocator.alloc(u8, max_frame_len + 1);
-    defer testing.allocator.free(big);
+    // Oversized frame rejection (use page_allocator to avoid 32 MiB DebugAllocator poisoning).
+    const big = try std.heap.page_allocator.alloc(u8, max_frame_len + 1);
+    defer std.heap.page_allocator.free(big);
     try testing.expectError(error.FrameTooLarge, client.sendFrame(big));
 
     // Normal frame echo

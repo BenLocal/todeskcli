@@ -6,7 +6,6 @@
 //!   forward.ForwardMsg:     1:fd (varint), 2:msg (bytes), 3:flag (varint)
 //!   forward.ForwardFd:      1:fd (varint)
 //!   forward.ForwardDisConn: 1:fd (varint)
-//!   forward.DisConn:        1:code (varint), 2:id (bytes), 3:varint, 4:varint, 5:xxx3, 6:xxx4
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const wire = @import("../wire.zig");
@@ -17,43 +16,57 @@ pub const ForwardMsg = struct {
     flag: u64 = 0,
 };
 
-pub const DisConn = struct {
-    code: u64 = 0,
-    id: []const u8 = "",
-};
-
 pub fn encodeForwardAuth(gpa: Allocator, cer: []const u8) Allocator.Error![]u8 {
-    var b: wire.Builder = .init(gpa);
-    errdefer b.deinit();
-    try b.bytes(1, cer);
-    return b.toOwned();
+    return wire.wrapBytes(gpa, 1, cer);
+}
+
+fn encodeFd(gpa: Allocator, fd: u64) Allocator.Error![]u8 {
+    var tmp: [10]u8 = undefined;
+    const vn = wire.encodeVarint(&tmp, fd);
+    const out = try gpa.alloc(u8, 1 + vn);
+    out[0] = 0x08;
+    @memcpy(out[1..], tmp[0..vn]);
+    return out;
 }
 
 pub fn encodeForwardConnect(gpa: Allocator, fd: u64) Allocator.Error![]u8 {
-    var b: wire.Builder = .init(gpa);
-    errdefer b.deinit();
-    try b.int(1, fd);
-    return b.toOwned();
-}
-
-pub fn encodeForwardMsg(gpa: Allocator, fd: u64, msg: []const u8, flag: u64) Allocator.Error![]u8 {
-    var b: wire.Builder = .init(gpa);
-    errdefer b.deinit();
-    try b.int(1, fd);
-    try b.bytes(2, msg);
-    if (flag != 0) try b.int(3, flag);
-    return b.toOwned();
+    return encodeFd(gpa, fd);
 }
 
 pub fn encodeForwardDisConn(gpa: Allocator, fd: u64) Allocator.Error![]u8 {
+    return encodeFd(gpa, fd);
+}
+
+/// Encodes `ForwardMsg` header `{ 1: fd, 2: <len-prefix> }` on the stack for zero-copy `writeVec`.
+pub fn encodeForwardMsgPrefix(buf: *[24]u8, fd: u64, msg_len: usize) []const u8 {
+    buf[0] = 0x08; // field 1, wire type 0
+    var vn: [10]u8 = undefined;
+    const n1 = wire.encodeVarint(&vn, fd);
+    @memcpy(buf[1 .. 1 + n1], vn[0..n1]);
+    buf[1 + n1] = 0x12; // field 2, wire type 2
+    const n2 = wire.encodeVarint(&vn, msg_len);
+    @memcpy(buf[2 + n1 .. 2 + n1 + n2], vn[0..n2]);
+    return buf[0 .. 2 + n1 + n2];
+}
+
+pub fn encodeForwardMsg(gpa: Allocator, fd: u64, msg: []const u8, flag: u64) Allocator.Error![]u8 {
+    var hdr: [24]u8 = undefined;
+    const prefix = encodeForwardMsgPrefix(&hdr, fd, msg.len);
+    if (flag == 0) {
+        const out = try gpa.alloc(u8, prefix.len + msg.len);
+        @memcpy(out[0..prefix.len], prefix);
+        if (msg.len > 0) @memcpy(out[prefix.len..], msg);
+        return out;
+    }
     var b: wire.Builder = .init(gpa);
     errdefer b.deinit();
-    try b.int(1, fd);
+    try b.buf.appendSlice(gpa, prefix);
+    try b.buf.appendSlice(gpa, msg);
+    try b.int(3, flag);
     return b.toOwned();
 }
 
 pub fn parseForwardMsg(data: []const u8) !ForwardMsg {
-    if (!wire.valid(data)) return error.InvalidWire;
     var out: ForwardMsg = .{};
     var it: wire.Iterator = .init(data);
     while (it.next() catch return error.InvalidWire) |f| {
@@ -73,27 +86,9 @@ pub fn parseForwardMsg(data: []const u8) !ForwardMsg {
     return out;
 }
 
-pub fn parseDisConn(data: []const u8) !DisConn {
-    if (!wire.valid(data)) return error.InvalidWire;
-    var out: DisConn = .{};
-    var it: wire.Iterator = .init(data);
-    while (it.next() catch return error.InvalidWire) |f| {
-        switch (f.number) {
-            1 => if (f.value == .varint) {
-                out.code = f.value.varint;
-            },
-            2 => if (f.value == .bytes) {
-                out.id = f.value.bytes;
-            },
-            else => {},
-        }
-    }
-    return out;
-}
-
 // --- Tests ------------------------------------------------------------------------------------
 
-test "forward.proto codecs round-trip Forward, ForwardConnect, ForwardMsg, ForwardDisConn, DisConn" {
+test "forward.proto codecs round-trip Forward, ForwardConnect, ForwardMsg, and ForwardDisConn" {
     const testing = std.testing;
 
     const auth = try encodeForwardAuth(testing.allocator, "cer-xyz");
@@ -114,12 +109,4 @@ test "forward.proto codecs round-trip Forward, ForwardConnect, ForwardMsg, Forwa
     const disconn_req = try encodeForwardDisConn(testing.allocator, 7);
     defer testing.allocator.free(disconn_req);
     try testing.expectEqual(@as(?u64, 7), wire.uint(disconn_req, 1));
-
-    var dc_b: wire.Builder = .init(testing.allocator);
-    defer dc_b.deinit();
-    try dc_b.int(1, 5);
-    try dc_b.bytes(2, "conn-9");
-    const dc_parsed = try parseDisConn(dc_b.buf.items);
-    try testing.expectEqual(@as(u64, 5), dc_parsed.code);
-    try testing.expectEqualStrings("conn-9", dc_parsed.id);
 }

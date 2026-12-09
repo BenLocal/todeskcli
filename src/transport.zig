@@ -23,14 +23,6 @@ pub const Backend = enum {
         if (std.ascii.eqlIgnoreCase(s, "relay")) return .relay;
         return null;
     }
-
-    pub fn name(b: Backend) []const u8 {
-        return switch (b) {
-            .auto => "auto",
-            .webrtc => "webrtc",
-            .relay => "relay",
-        };
-    }
 };
 
 pub const MuxOp = enum(u8) {
@@ -99,13 +91,16 @@ pub fn parseOpenPayload(payload: []const u8) MuxError!OpenTarget {
     const port = std.mem.readInt(u16, payload[0..2], .big);
     const host = payload[2..];
     if (port == 0 or host.len == 0) return error.InvalidTarget;
+    if (host.len > 512) return error.HostTooLong;
     return .{ .host = host, .port = port };
 }
 
 /// Validates requested backend against build flags and ticket relay fields.
 pub fn selectRelayBackend(backend: Backend, relay_host: []const u8, relay_port: u64, cer: []const u8) SelectError!void {
     if (backend == .webrtc and !build_options.webrtc) return error.WebRtcNotBuilt;
-    if (relay_host.len == 0 or relay_port == 0 or cer.len == 0) return error.NoRelayEndpoint;
+    if (relay_host.len == 0 or relay_port == 0 or relay_port > std.math.maxInt(u16) or cer.len == 0) {
+        return error.NoRelayEndpoint;
+    }
 }
 
 pub const OwnedMuxFrame = struct {
@@ -145,7 +140,9 @@ pub const RelayTransport = struct {
     }
 
     pub fn close(t: *RelayTransport) void {
+        const locked = if (t.write_lock.lock(t.io)) |_| true else |_| false;
         t.relay_client.disconnectPeer();
+        if (locked) t.write_lock.unlock(t.io);
         t.relay_client.close();
     }
 
@@ -154,18 +151,25 @@ pub const RelayTransport = struct {
     }
 
     pub fn sendMux(t: *RelayTransport, op: MuxOp, stream_id: u32, payload: []const u8) !void {
-        const frame = try encodeMuxFrame(t.gpa, op, stream_id, payload);
-        defer t.gpa.free(frame);
+        var mux_hdr: [mux_header_len]u8 = undefined;
+        mux_hdr[0] = @backingInt(op);
+        std.mem.writeInt(u32, mux_hdr[1..5], stream_id, .big);
+
+        var fmsg_buf: [24]u8 = undefined;
+        const fmsg_prefix = forward.encodeForwardMsgPrefix(&fmsg_buf, t.relay_client.peer_fd, mux_header_len + payload.len);
 
         try t.write_lock.lock(t.io);
         defer t.write_lock.unlock(t.io);
-        try t.relay_client.sendPayload(frame, 0);
+        try t.relay_client.sendFrameParts(.forward_msg, &.{ fmsg_prefix, &mux_hdr, payload });
     }
 
     pub fn sendOpen(t: *RelayTransport, stream_id: u32, host: []const u8, port: u16) !void {
-        const p = try encodeOpenPayload(t.gpa, host, port);
-        defer t.gpa.free(p);
-        try t.sendMux(.open, stream_id, p);
+        if (host.len == 0 or port == 0) return error.InvalidTarget;
+        if (host.len > 512) return error.HostTooLong;
+        var open_buf: [2 + 512]u8 = undefined;
+        std.mem.writeInt(u16, open_buf[0..2], port, .big);
+        @memcpy(open_buf[2..][0..host.len], host);
+        try t.sendMux(.open, stream_id, open_buf[0 .. 2 + host.len]);
     }
 
     pub fn sendHeartbeat(t: *RelayTransport) !void {
@@ -199,7 +203,7 @@ pub const RelayTransport = struct {
                     };
                     const base = @intFromPtr(frame.body.ptr);
                     const start = @intFromPtr(mux.payload.ptr) - base;
-                    if (gpa.ptr == t.gpa.ptr) {
+                    if (gpa.ptr == t.gpa.ptr and gpa.vtable == t.gpa.vtable) {
                         keep_body = true;
                         return .{
                             .op = mux.op,

@@ -37,39 +37,41 @@ pub const Response = enum(u64) {
     rule_mutation = 20042,
 };
 
+fn matchPortmapResponse(response: Response, frame: []const u8) bool {
+    const notify = local.parseCenterNotify(frame) orelse return false;
+    if (local.parseErrorResp(frame) != null) return true;
+    if (notify.msg_id == local.center_msg.port_mapping_connect_resp) {
+        const envelope = pm.unwrapEnvelope(notify.payload);
+        if (envelope.sub_op == 0 or envelope.sub_op == @backingInt(response)) return true;
+    }
+    return false;
+}
+
 /// Wait for the matching Center response, ignoring unsolicited notifications.
 /// The caller owns the returned frame.
 pub fn recvResponse(client: *ipc.Client, response: Response) ![]u8 {
-    for (0..64) |_| {
-        const frame = try client.recvFrame();
-        if (local.parseCenterNotify(frame)) |notify| {
-            if (local.parseErrorResp(frame) != null) return frame;
-            if (notify.msg_id == local.center_msg.port_mapping_connect_resp) {
-                const envelope = pm.unwrapEnvelope(notify.payload);
-                if (envelope.sub_op == 0 or envelope.sub_op == @backingInt(response)) return frame;
-            }
-        }
-        client.gpa.free(frame);
-    }
-    return error.UnexpectedResponse;
+    return client.recvMatching(response, matchPortmapResponse);
 }
 
-pub fn resolveBackend(app: *App, cfg_transport: []const u8) !transport.Backend {
+pub const BackendOutcome = union(enum) {
+    ok: transport.Backend,
+    exit: Exit,
+};
+
+pub fn resolveBackend(app: *App, cfg_transport: []const u8) BackendOutcome {
     if (app.env.get("TODESKCLI_TRANSPORT")) |ev| {
         if (ev.len != 0) {
-            return transport.Backend.parse(ev) orelse {
-                _ = app.fail(.usage, "invalid TODESKCLI_TRANSPORT (expected auto|webrtc|relay): {s}", .{ev});
-                return error.Reported;
-            };
+            return .{ .ok = transport.Backend.parse(ev) orelse return .{
+                .exit = app.fail(.usage, "invalid TODESKCLI_TRANSPORT (expected auto|webrtc|relay): {s}", .{ev}),
+            } };
         }
     }
     if (cfg_transport.len != 0) {
-        return transport.Backend.parse(cfg_transport) orelse {
-            _ = app.fail(.usage, "invalid transport in config.json (expected auto|webrtc|relay): {s}", .{cfg_transport});
-            return error.Reported;
-        };
+        return .{ .ok = transport.Backend.parse(cfg_transport) orelse return .{
+            .exit = app.fail(.usage, "invalid transport in config.json (expected auto|webrtc|relay): {s}", .{cfg_transport}),
+        } };
     }
-    return .auto;
+    return .{ .ok = .auto };
 }
 
 /// Requests a `LocalPortMappingConnectReq` (`field 170`) ticket from `ToDesk_Service`.
@@ -100,22 +102,11 @@ pub fn acquirePortmapTicket(
     };
     defer app.gpa.free(resp);
 
-    if (local.parseErrorResp(resp)) |e| {
-        if (e.code == local.center_code.not_signed_in) {
-            return .{ .exit = app.fail(.not_signed_in, "ToDesk_Service is not signed in (code {d})", .{e.code}) };
-        }
-        return .{ .exit = app.fail(.remote, "remote error code {d}: {s}", .{ e.code, e.message }) };
-    }
+    if (app.failCenterError(resp, true)) |code| return .{ .exit = code };
 
     const notify = local.parseCenterNotify(resp) orelse {
         return .{ .exit = app.fail(.remote, "unexpected response to portmap connect request", .{}) };
     };
-    if (pm.parseInnerError(notify.payload)) |e| {
-        if (e.code == local.center_code.not_signed_in) {
-            return .{ .exit = app.fail(.not_signed_in, "ToDesk_Service is not signed in (code {d})", .{e.code}) };
-        }
-        return .{ .exit = app.fail(.remote, "remote error code {d}: {s}", .{ e.code, e.message }) };
-    }
 
     const ticket = pm.parseConnectResult(app.arena, notify.payload) catch |err| switch (err) {
         error.RemoteError => return .{ .exit = app.fail(.remote, "portmap connect rejected by Center", .{}) },
@@ -137,11 +128,12 @@ const StreamState = struct {
     gpa: Allocator,
     io: Io,
     sock: net.Stream,
-    queue: Io.Queue([]u8),
-    queue_buf: [stream_queue_capacity][]u8 = undefined,
+    queue: Io.Queue(transport.OwnedMuxFrame),
+    queue_buf: [stream_queue_capacity]transport.OwnedMuxFrame = undefined,
     open_ev: Io.Event = .unset,
-    open_ok: bool = false,
+    open_ok: std.atomic.Value(bool) = .init(false),
     closed: std.atomic.Value(bool) = .init(false),
+    refs: std.atomic.Value(u32) = .init(2),
 
     fn create(gpa: Allocator, io: Io, id: u32, sock: net.Stream) Allocator.Error!*StreamState {
         const s = try gpa.create(StreamState);
@@ -152,11 +144,21 @@ const StreamState = struct {
             .sock = sock,
             .queue = .init(&s.queue_buf),
         };
+        s.queue = .init(&s.queue_buf);
         return s;
     }
 
-    fn initQueue(s: *StreamState) void {
-        s.queue = .init(&s.queue_buf);
+    fn retain(s: *StreamState) void {
+        _ = s.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(s: *StreamState) void {
+        if (s.refs.fetchSub(1, .acq_rel) == 1) s.destroyFinal();
+    }
+
+    fn closeQueueOnly(s: *StreamState) void {
+        s.queue.close(s.io);
+        s.open_ev.set(s.io);
     }
 
     fn shutdownAndCloseQueue(s: *StreamState) void {
@@ -167,14 +169,14 @@ const StreamState = struct {
         }
     }
 
-    fn destroy(s: *StreamState) void {
+    fn destroyFinal(s: *StreamState) void {
         s.shutdownAndCloseQueue();
-        // Drain any remaining buffered slices after queue.close().
-        var one: [1][]u8 = undefined;
+        // Drain any remaining buffered frames after queue.close().
+        var one: [1]transport.OwnedMuxFrame = undefined;
         while (true) {
             const n = s.queue.getUncancelable(s.io, &one, 1) catch break;
             if (n == 0) break;
-            s.gpa.free(one[0]);
+            one[0].deinit(s.gpa);
         }
         s.sock.close(s.io);
         s.gpa.destroy(s);
@@ -201,9 +203,19 @@ const RelaySession = struct {
         if (self.dead.load(.acquire)) return null;
         if (self.streams.count() >= max_streams_per_rule) return null;
 
-        const id = self.next_stream_id.fetchAdd(1, .monotonic);
+        var id: u32 = 0;
+        var tries: usize = 0;
+        while (tries < max_streams_per_rule + 4) : (tries += 1) {
+            const cand = self.next_stream_id.fetchAdd(1, .monotonic);
+            if (cand != 0 and !self.streams.contains(cand)) {
+                id = cand;
+                break;
+            }
+        }
+        if (id == 0) return null;
+
         const st = try StreamState.create(self.gpa, self.io, id, sock);
-        st.initQueue();
+        errdefer st.destroyFinal();
         try self.streams.put(self.gpa, id, st);
         return st;
     }
@@ -211,7 +223,9 @@ const RelaySession = struct {
     fn lookupStream(self: *RelaySession, id: u32) ?*StreamState {
         self.mu.lock(self.io) catch return null;
         defer self.mu.unlock(self.io);
-        return self.streams.get(id);
+        const st = self.streams.get(id) orelse return null;
+        st.retain();
+        return st;
     }
 
     fn takeStream(self: *RelaySession, id: u32) ?*StreamState {
@@ -238,7 +252,7 @@ const RelaySession = struct {
         self.mu.lock(self.io) catch {};
         var it = self.streams.valueIterator();
         while (it.next()) |st_ptr| {
-            st_ptr.*.destroy();
+            st_ptr.*.release();
         }
         self.streams.deinit(self.gpa);
         self.mu.unlock(self.io);
@@ -248,11 +262,10 @@ const RelaySession = struct {
 
     fn runStream(self: *RelaySession, st: *StreamState, spec: pm.ForwardSpec) Io.Cancelable!void {
         defer {
-            if (self.takeStream(st.id)) |owned| {
-                owned.destroy();
-            } else {
-                // Might have already been closed; clean up if we hold ownership after remove.
+            if (self.takeStream(st.id)) |in_map| {
+                in_map.release();
             }
+            st.release();
         }
 
         self.tr.sendOpen(st.id, spec.target_host, spec.target_port) catch {
@@ -270,7 +283,7 @@ const RelaySession = struct {
             return;
         };
 
-        if (!st.open_ok or st.closed.load(.acquire)) {
+        if (!st.open_ok.load(.acquire) or st.closed.load(.acquire)) {
             st.shutdownAndCloseQueue();
             return;
         }
@@ -279,15 +292,29 @@ const RelaySession = struct {
             fn loop(stream: *StreamState) void {
                 var wbuf: [max_chunk_size]u8 = undefined;
                 var w = stream.sock.writer(stream.io, &wbuf);
+                var batch: [16]transport.OwnedMuxFrame = undefined;
+                var failed = false;
                 while (!stream.closed.load(.acquire)) {
-                    const chunk = stream.queue.getOne(stream.io) catch break;
-                    defer stream.gpa.free(chunk);
-                    if (chunk.len > 0) {
-                        w.interface.writeAll(chunk) catch break;
-                        w.interface.flush() catch break;
+                    const n = stream.queue.get(stream.io, &batch, 1) catch break;
+                    for (batch[0..n]) |frame| {
+                        defer frame.deinit(stream.gpa);
+                        if (!failed and !stream.closed.load(.acquire)) {
+                            const data = frame.payload();
+                            if (data.len > 0) {
+                                w.interface.writeAll(data) catch {
+                                    failed = true;
+                                };
+                            }
+                        }
                     }
+                    if (failed or stream.closed.load(.acquire)) break;
+                    w.interface.flush() catch break;
                 }
-                stream.shutdownAndCloseQueue();
+                if (!failed and !stream.closed.load(.acquire)) {
+                    stream.sock.shutdown(stream.io, .send) catch {};
+                } else {
+                    stream.shutdownAndCloseQueue();
+                }
             }
         };
 
@@ -306,8 +333,8 @@ const RelaySession = struct {
             self.tr.sendMux(.data, st.id, buf[0..n]) catch break;
         }
         self.tr.sendMux(.close, st.id, &.{}) catch {};
+        writer_task.await(self.io);
         st.shutdownAndCloseQueue();
-        writer_task.cancel(self.io);
     }
 
     fn recvLoop(self: *RelaySession) Io.Cancelable!void {
@@ -320,32 +347,33 @@ const RelaySession = struct {
                 log.info("portmap relay read ended: {t}", .{err});
                 break;
             } orelse break;
-            defer mux.deinit(self.gpa);
+            var consumed = false;
+            defer if (!consumed) mux.deinit(self.gpa);
 
             switch (mux.op) {
                 .open_ok => {
                     if (self.lookupStream(mux.stream_id)) |st| {
-                        st.open_ok = true;
+                        defer st.release();
+                        st.open_ok.store(true, .release);
                         st.open_ev.set(self.io);
                     }
                 },
                 .open_err => {
                     if (self.lookupStream(mux.stream_id)) |st| {
+                        defer st.release();
                         log.warn("remote rejected stream {d}", .{mux.stream_id});
-                        st.open_ok = false;
+                        st.open_ok.store(false, .release);
                         st.open_ev.set(self.io);
                         st.shutdownAndCloseQueue();
                     }
                 },
                 .data => {
                     if (self.lookupStream(mux.stream_id)) |st| {
-                        const copy = self.gpa.dupe(u8, mux.payload()) catch {
-                            st.shutdownAndCloseQueue();
-                            continue;
-                        };
-                        const pushed = st.queue.put(self.io, &.{copy}, 0) catch 0;
-                        if (pushed == 0) {
-                            self.gpa.free(copy);
+                        defer st.release();
+                        const pushed = st.queue.put(self.io, &.{mux}, 0) catch 0;
+                        if (pushed == 1) {
+                            consumed = true;
+                        } else {
                             log.warn("closing slow stream {d} (queue full)", .{mux.stream_id});
                             self.tr.sendMux(.close, mux.stream_id, &.{}) catch {};
                             st.shutdownAndCloseQueue();
@@ -354,7 +382,8 @@ const RelaySession = struct {
                 },
                 .close => {
                     if (self.lookupStream(mux.stream_id)) |st| {
-                        st.shutdownAndCloseQueue();
+                        defer st.release();
+                        st.closeQueueOnly();
                     }
                 },
                 else => {},
@@ -363,11 +392,7 @@ const RelaySession = struct {
     }
 
     fn heartbeatLoop(self: *RelaySession) Io.Cancelable!void {
-        while (!self.dead.load(.acquire)) {
-            self.io.sleep(Io.Duration.fromSeconds(heartbeat_interval_s), .awake) catch break;
-            if (self.dead.load(.acquire)) break;
-            self.tr.sendHeartbeat() catch break;
-        }
+        app_mod.runHeartbeat(self.io, &self.tr, heartbeat_interval_s, &self.dead);
     }
 };
 
@@ -413,6 +438,7 @@ const TunnelController = struct {
     fn acceptLoop(c: *TunnelController, l: *ListenerState) Io.Cancelable!void {
         while (!c.shouldStop()) {
             const client = l.srv.accept(c.io) catch break;
+            ipc.setTcpNoDelay(client);
             if (c.shouldStop()) {
                 client.close(c.io);
                 break;
@@ -437,7 +463,8 @@ const TunnelController = struct {
             }
             sess.stream_group.concurrent(c.io, RelaySession.runStream, .{ sess, st.?, l.spec }) catch {
                 c.mu.unlock(c.io);
-                if (sess.takeStream(st.?.id)) |owned| owned.destroy();
+                if (sess.takeStream(st.?.id)) |in_map| in_map.release();
+                st.?.release();
                 continue;
             };
             c.mu.unlock(c.io);
@@ -465,14 +492,21 @@ fn allListenersReachedLimit(listeners: []const ListenerState, max_accepts: ?usiz
 pub fn runTunnel(app: *App, opts: TunnelOpts) !Exit {
     interrupts.installShutdownHandlers();
 
-    var ticket = switch (try acquirePortmapTicket(app, opts.ipc_addr, opts.target_id, opts.backend)) {
+    const initial_ticket = switch (try acquirePortmapTicket(app, opts.ipc_addr, opts.target_id, opts.backend)) {
         .ok => |t| t,
         .exit => |code| return code,
     };
 
-    var tr = transport.RelayTransport.connect(app.gpa, app.io, ticket.server, @intCast(ticket.port), ticket.cer) catch |err| {
-        return app.fail(.connect, "cannot connect portmap relay {s}:{d}: {t}", .{ ticket.server, ticket.port, err });
+    var current_tr: ?transport.RelayTransport = transport.RelayTransport.connect(
+        app.gpa,
+        app.io,
+        initial_ticket.server,
+        @intCast(initial_ticket.port),
+        initial_ticket.cer,
+    ) catch |err| {
+        return app.fail(.connect, "cannot connect portmap relay {s}:{d}: {t}", .{ initial_ticket.server, initial_ticket.port, err });
     };
+    errdefer if (current_tr) |*t| t.close();
 
     // Bind local TCP listeners once relay is ready; keep listeners open across reconnects (spec §7.3).
     const listeners = try app.gpa.alloc(ListenerState, opts.specs.len);
@@ -519,6 +553,9 @@ pub fn runTunnel(app: *App, opts: TunnelOpts) !Exit {
     var final_exit: Exit = .ok;
 
     while (!ctrl.shouldStop()) {
+        const tr = current_tr orelse break;
+        current_tr = null;
+
         const sess = try app.gpa.create(RelaySession);
         sess.* = .{
             .gpa = app.gpa,
@@ -529,7 +566,10 @@ pub fn runTunnel(app: *App, opts: TunnelOpts) !Exit {
 
         const connected_at = Io.Clock.awake.now(app.io);
 
-        ctrl.mu.lock(app.io) catch break;
+        ctrl.mu.lock(app.io) catch {
+            sess.destroy();
+            break;
+        };
         ctrl.active_session = sess;
         ctrl.mu.unlock(app.io);
 
@@ -538,7 +578,7 @@ pub fn runTunnel(app: *App, opts: TunnelOpts) !Exit {
         try session_group.concurrent(app.io, RelaySession.heartbeatLoop, .{sess});
         if (opts.ready_ev) |ev| ev.set(app.io);
 
-        // Poll lightly for signals/shutdown/max_accepts or wait for session close.
+        // Wait for session close or accept limit without leaking/reusing closed transports.
         while (!ctrl.shouldStop()) {
             sess.done_ev.waitTimeout(app.io, .{ .duration = .{
                 .raw = Io.Duration.fromMilliseconds(200),
@@ -588,31 +628,39 @@ pub fn runTunnel(app: *App, opts: TunnelOpts) !Exit {
             backoff_s = 1;
         }
 
-        log.warn("tunnel disconnected; reconnecting in {d}s", .{backoff_s});
-        var slept_ms: u32 = 0;
-        const target_ms = backoff_s * 1000;
-        while (slept_ms < target_ms and !ctrl.shouldStop()) : (slept_ms += 200) {
-            app.io.sleep(Io.Duration.fromMilliseconds(200), .awake) catch break;
-        }
-        if (ctrl.shouldStop()) break;
-        backoff_s = @min(backoff_s * 2, max_backoff_s);
+        while (!ctrl.shouldStop()) {
+            log.warn("tunnel disconnected; reconnecting in {d}s", .{backoff_s});
+            var slept_ms: u32 = 0;
+            const target_ms = backoff_s * 1000;
+            while (slept_ms < target_ms and !ctrl.shouldStop()) : (slept_ms += 200) {
+                app.io.sleep(Io.Duration.fromMilliseconds(200), .awake) catch break;
+            }
+            if (ctrl.shouldStop()) break;
+            backoff_s = @min(backoff_s * 2, max_backoff_s);
 
-        // Re-acquire fresh ticket; terminal control errors stop retries immediately (spec §7.3).
-        const next_ticket = switch (try acquirePortmapTicket(app, opts.ipc_addr, opts.target_id, opts.backend)) {
-            .ok => |t| t,
-            .exit => |code| {
-                if (code == .not_signed_in or code == .no_device) {
-                    final_exit = code;
-                    break;
-                }
+            // Re-acquire fresh ticket; terminal control errors stop retries immediately (spec §7.3).
+            const next_ticket = switch (try acquirePortmapTicket(app, opts.ipc_addr, opts.target_id, opts.backend)) {
+                .ok => |t| t,
+                .exit => |code| {
+                    if (code == .not_signed_in or code == .no_device) {
+                        final_exit = code;
+                        break;
+                    }
+                    continue;
+                },
+            };
+            current_tr = transport.RelayTransport.connect(
+                app.gpa,
+                app.io,
+                next_ticket.server,
+                @intCast(next_ticket.port),
+                next_ticket.cer,
+            ) catch |err| {
+                log.warn("relay reconnect failed: {t}", .{err});
                 continue;
-            },
-        };
-        tr = transport.RelayTransport.connect(app.gpa, app.io, next_ticket.server, @intCast(next_ticket.port), next_ticket.cer) catch |err| {
-            log.warn("relay reconnect failed: {t}", .{err});
-            continue;
-        };
-        ticket = next_ticket;
+            };
+            break;
+        }
     }
 
     ctrl.stop.store(true, .release);
@@ -708,11 +756,7 @@ pub fn runProxyIo(
         }
 
         fn heartbeatLoop(relay_tr: *transport.RelayTransport, io: Io, stop: *std.atomic.Value(bool)) void {
-            while (!stop.load(.acquire)) {
-                io.sleep(Io.Duration.fromSeconds(heartbeat_interval_s), .awake) catch break;
-                if (stop.load(.acquire)) break;
-                relay_tr.sendHeartbeat() catch break;
-            }
+            app_mod.runHeartbeat(io, relay_tr, heartbeat_interval_s, stop);
         }
 
         fn stdinLoop(

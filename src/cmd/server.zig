@@ -23,6 +23,17 @@ pub const ServiceInfo = struct {
     loaded: bool,
     state: []const u8,
     pid: ?u32,
+
+    fn init(service: []const u8, manager: []const u8, state: []const u8) ServiceInfo {
+        return .{
+            .service = service,
+            .manager = manager,
+            .running = false,
+            .loaded = false,
+            .state = state,
+            .pid = null,
+        };
+    }
 };
 
 pub const StatusOutput = struct {
@@ -128,56 +139,25 @@ pub fn buildActionArgv(
     if (action == .status or platform == .other) return error.UnsupportedPlatform;
 
     var argv: std.ArrayList([]const u8) = .empty;
+    if (use_sudo and (platform == .macos or platform == .linux)) try argv.append(arena, "sudo");
     switch (platform) {
         .macos => {
-            if (use_sudo) try argv.append(arena, "sudo");
-            try argv.append(arena, "launchctl");
             const target = try std.fmt.allocPrint(arena, "system/{s}", .{service});
             switch (action) {
-                .start => if (loaded) {
-                    try argv.append(arena, "kickstart");
-                    try argv.append(arena, target);
+                .start, .restart => if (loaded) {
+                    try argv.appendSlice(arena, if (action == .restart)
+                        &.{ "launchctl", "kickstart", "-k", target }
+                    else
+                        &.{ "launchctl", "kickstart", target });
                 } else {
-                    try argv.append(arena, "bootstrap");
-                    try argv.append(arena, "system");
-                    try argv.append(arena, plist);
+                    try argv.appendSlice(arena, &.{ "launchctl", "bootstrap", "system", plist });
                 },
-                .stop => {
-                    try argv.append(arena, "bootout");
-                    try argv.append(arena, target);
-                },
-                .restart => if (loaded) {
-                    try argv.append(arena, "kickstart");
-                    try argv.append(arena, "-k");
-                    try argv.append(arena, target);
-                } else {
-                    try argv.append(arena, "bootstrap");
-                    try argv.append(arena, "system");
-                    try argv.append(arena, plist);
-                },
+                .stop => try argv.appendSlice(arena, &.{ "launchctl", "bootout", target }),
                 .status => unreachable,
             }
         },
-        .linux => {
-            if (use_sudo) try argv.append(arena, "sudo");
-            try argv.append(arena, "systemctl");
-            try argv.append(arena, switch (action) {
-                .start => "start",
-                .stop => "stop",
-                .restart => "restart",
-                .status => unreachable,
-            });
-            try argv.append(arena, service);
-        },
-        .windows => {
-            try argv.append(arena, "sc");
-            try argv.append(arena, switch (action) {
-                .stop => "stop",
-                .start, .restart => "start",
-                .status => unreachable,
-            });
-            try argv.append(arena, service);
-        },
+        .linux => try argv.appendSlice(arena, &.{ "systemctl", @tagName(action), service }),
+        .windows => try argv.appendSlice(arena, &.{ "sc", if (action == .stop) "stop" else "start", service }),
         .other => unreachable,
     }
     return argv.items;
@@ -271,46 +251,26 @@ pub fn parseScQuery(stdout: []const u8, service: []const u8) ServiceInfo {
 }
 
 fn queryService(arena: Allocator, io: Io, platform: Platform, service: []const u8) ServiceInfo {
-    switch (platform) {
-        .macos => {
-            const target = std.fmt.allocPrint(arena, "system/{s}", .{service}) catch return .{
-                .service = service,
-                .manager = "launchd",
-                .running = false,
-                .loaded = false,
-                .state = "unknown",
-                .pid = null,
-            };
-            const res = std.process.run(arena, io, .{ .argv = &.{ "launchctl", "print", target } }) catch {
-                return .{ .service = service, .manager = "launchd", .running = false, .loaded = false, .state = "stopped", .pid = null };
-            };
-            if (!res.term.success()) {
-                return .{ .service = service, .manager = "launchd", .running = false, .loaded = false, .state = "stopped", .pid = null };
-            }
-            return parseLaunchctlPrint(res.stdout, service);
+    const mgr = managerName(platform);
+    const argv: []const []const u8 = switch (platform) {
+        .macos => blk: {
+            const target = std.fmt.allocPrint(arena, "system/{s}", .{service}) catch
+                return ServiceInfo.init(service, mgr, "unknown");
+            break :blk &.{ "launchctl", "print", target };
         },
-        .linux => {
-            const res = std.process.run(arena, io, .{
-                .argv = &.{ "systemctl", "show", "--no-pager", "-p", "LoadState,ActiveState,SubState,MainPID", service },
-            }) catch {
-                return .{ .service = service, .manager = "systemd", .running = false, .loaded = false, .state = "unknown", .pid = null };
-            };
-            if (!res.term.success()) {
-                return .{ .service = service, .manager = "systemd", .running = false, .loaded = false, .state = "stopped", .pid = null };
-            }
-            return parseSystemctlShow(res.stdout, service);
-        },
-        .windows => {
-            const res = std.process.run(arena, io, .{ .argv = &.{ "sc", "query", service } }) catch {
-                return .{ .service = service, .manager = "sc", .running = false, .loaded = false, .state = "unknown", .pid = null };
-            };
-            if (!res.term.success()) {
-                return .{ .service = service, .manager = "sc", .running = false, .loaded = false, .state = "stopped", .pid = null };
-            }
-            return parseScQuery(res.stdout, service);
-        },
-        .other => return .{ .service = service, .manager = "unsupported", .running = false, .loaded = false, .state = "unsupported", .pid = null },
-    }
+        .linux => &.{ "systemctl", "show", "--no-pager", "-p", "LoadState,ActiveState,SubState,MainPID", service },
+        .windows => &.{ "sc", "query", service },
+        .other => return ServiceInfo.init(service, mgr, "unsupported"),
+    };
+    const res = std.process.run(arena, io, .{ .argv = argv }) catch
+        return ServiceInfo.init(service, mgr, if (platform == .macos) "stopped" else "unknown");
+    if (!res.term.success()) return ServiceInfo.init(service, mgr, "stopped");
+    return switch (platform) {
+        .macos => parseLaunchctlPrint(res.stdout, service),
+        .linux => parseSystemctlShow(res.stdout, service),
+        .windows => parseScQuery(res.stdout, service),
+        .other => unreachable,
+    };
 }
 
 fn probeIpc(gpa: Allocator, io: Io, addr: []const u8) bool {
@@ -320,10 +280,13 @@ fn probeIpc(gpa: Allocator, io: Io, addr: []const u8) bool {
 }
 
 fn waitForIpc(gpa: Allocator, io: Io, addr: []const u8, want_reachable: bool) bool {
-    const steps: u32 = wait_timeout_ms / @as(u32, @intCast(wait_poll_ms));
-    for (0..steps) |_| {
+    var elapsed_ms: u32 = 0;
+    var step_ms: u32 = 25;
+    while (elapsed_ms < wait_timeout_ms) {
         if (probeIpc(gpa, io, addr) == want_reachable) return true;
-        io.sleep(.fromMilliseconds(wait_poll_ms), .awake) catch return false;
+        io.sleep(.fromMilliseconds(step_ms), .awake) catch return false;
+        elapsed_ms += step_ms;
+        step_ms = @min(step_ms * 2, wait_poll_ms);
     }
     return probeIpc(gpa, io, addr) == want_reachable;
 }
@@ -521,7 +484,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     const settled = if (no_wait) probeIpc(app.gpa, app.io, ipc_addr) == want_ipc else waitForIpc(app.gpa, app.io, ipc_addr, want_ipc);
 
     const after = queryService(app.arena, app.io, platform, service);
-    const ipc_after = probeIpc(app.gpa, app.io, ipc_addr);
+    const ipc_after = if (settled) want_ipc else !want_ipc;
     try printStatusText(app, after, ipc_addr, ipc_after);
 
     if (!no_wait and !settled) {

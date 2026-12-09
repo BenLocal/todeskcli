@@ -5,6 +5,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const ipc = @import("ipc.zig");
+const local = @import("proto/local.zig");
+const proto_portmap = @import("proto/portmap.zig");
 
 pub var log_level: std.log.Level = .warn;
 
@@ -84,7 +86,35 @@ pub const App = struct {
             else => app.fail(.other, "error: {t}", .{err}),
         };
     }
+
+    pub fn failCenterError(app: *App, resp: []const u8, check_portmap_inner: bool) ?Exit {
+        if (local.parseErrorResp(resp)) |e| {
+            if (e.code == local.center_code.not_signed_in) {
+                return app.fail(.not_signed_in, "ToDesk_Service is not signed in (code {d})", .{e.code});
+            }
+            return app.fail(.remote, "remote error code {d}: {s}", .{ e.code, e.message });
+        }
+        if (check_portmap_inner) {
+            if (local.parseCenterNotify(resp)) |notify| {
+                if (proto_portmap.parseInnerError(notify.payload)) |e| {
+                    if (e.code == local.center_code.not_signed_in) {
+                        return app.fail(.not_signed_in, "ToDesk_Service is not signed in (code {d})", .{e.code});
+                    }
+                    return app.fail(.remote, "remote error code {d}: {s}", .{ e.code, e.message });
+                }
+            }
+        }
+        return null;
+    }
 };
+
+pub fn runHeartbeat(io: Io, session: anytype, interval_s: i64, stop: ?*const std.atomic.Value(bool)) void {
+    while (stop == null or !stop.?.load(.acquire)) {
+        io.sleep(Io.Duration.fromSeconds(interval_s), .awake) catch break;
+        if (stop) |s| if (s.load(.acquire)) break;
+        session.sendHeartbeat() catch break;
+    }
+}
 
 pub fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);

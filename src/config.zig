@@ -8,8 +8,6 @@ const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 
 const is_windows = builtin.os.tag == .windows;
-const private_file_perms: Io.File.Permissions = if (is_windows) .default_file else .fromMode(0o600);
-const private_dir_perms: Io.File.Permissions = if (is_windows) .default_dir else .fromMode(0o700);
 
 fn isInsecure(perms: Io.File.Permissions) bool {
     return if (is_windows) false else (perms.toMode() & 0o077 != 0);
@@ -88,30 +86,6 @@ pub fn load(arena: Allocator, io: Io, path: []const u8) !Config {
         error.OutOfMemory => |e| return e,
         else => return error.InvalidConfig,
     };
-}
-
-/// Atomically writes `path.tmp` (mode 0600), fsyncs, and renames over `path`.
-pub fn save(io: Io, path: []const u8, cfg: Config) !void {
-    const cwd = Io.Dir.cwd();
-    if (std.fs.path.dirname(path)) |dir| {
-        _ = try cwd.createDirPathStatus(io, dir, private_dir_perms);
-    }
-
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path});
-    {
-        const file = try cwd.createFile(io, tmp, .{ .permissions = private_file_perms });
-        defer file.close(io);
-        if (!is_windows) try file.setPermissions(io, private_file_perms);
-
-        var buf: [2048]u8 = undefined;
-        var w = file.writer(io, &buf);
-        std.json.Stringify.value(cfg, .{ .whitespace = .indent_2 }, &w.interface) catch return w.err orelse error.WriteFailed;
-        w.interface.writeByte('\n') catch return w.err orelse error.WriteFailed;
-        w.interface.flush() catch return w.err orelse error.WriteFailed;
-        try file.sync(io);
-    }
-    try cwd.rename(tmp, cwd, path, io);
 }
 
 fn isValidNumericUserId(s: []const u8) bool {
@@ -265,7 +239,7 @@ test "resolvePath honors TODESKCLI_CONFIG, XDG_CONFIG_HOME, and HOME" {
     try testing.expectEqualStrings("/custom/td.json", try resolvePath(arena, &env));
 }
 
-test "save atomic round-trip and insecure permissions check" {
+test "load honors missing files, valid JSON, and insecure permissions check" {
     const testing = std.testing;
     const io = testing.io;
 
@@ -277,19 +251,23 @@ test "save atomic round-trip and insecure permissions check" {
     const arena = arena_state.allocator();
 
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const cfg_path = try std.fs.path.join(arena, &.{ dir_path, "sub", "config.json" });
+    const cfg_path = try std.fs.path.join(arena, &.{ dir_path, "config.json" });
 
     // Missing file yields defaults
     const empty = try load(arena, io, cfg_path);
     try testing.expectEqualStrings("auto", empty.transport);
 
-    // Save + load round-trip
-    try save(io, cfg_path, .{
-        .ipc_addr = "127.0.0.1:35600",
-        .user_id = "1234567",
-        .transport = "webrtc",
-        .aliases = &.{.{ .name = "office", .device_id = "123456" }},
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "config.json",
+        .data =
+        \\{"ipc_addr":"127.0.0.1:35600","user_id":"1234567","transport":"webrtc","aliases":[{"name":"office","device_id":"123456"}]}
+        ,
     });
+    if (!is_windows) {
+        const f = try tmp.dir.openFile(io, "config.json", .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o600));
+    }
     const loaded = try load(arena, io, cfg_path);
     try testing.expectEqualStrings("127.0.0.1:35600", loaded.ipc_addr);
     try testing.expectEqualStrings("1234567", loaded.user_id);
@@ -299,7 +277,7 @@ test "save atomic round-trip and insecure permissions check" {
 
     // POSIX: 0644 must be rejected with InsecurePermissions
     if (!is_windows) {
-        const f = try Io.Dir.cwd().openFile(io, cfg_path, .{});
+        const f = try tmp.dir.openFile(io, "config.json", .{});
         defer f.close(io);
         try f.setPermissions(io, .fromMode(0o644));
         try testing.expectError(error.InsecurePermissions, load(arena, io, cfg_path));

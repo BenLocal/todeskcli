@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared remote CMD/PTY session client over local IPC (`ConnIdReq 0x801`),
 //! `forward.proto` TCP relay, and SIP004 `xchacha20-ietf-poly1305` AEAD.
-//! Used by both `terminal` and `exec`. Never logs passwords, `cer`, keys, or payloads.
+//! Used by `terminal`, `exec`, and `file`. Never logs passwords, `cer`, keys, or payloads.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const app_mod = @import("app.zig");
 const App = app_mod.App;
 const Exit = app_mod.Exit;
+const eql = app_mod.eql;
+const isFlag = app_mod.isFlag;
 const ipc = @import("ipc.zig");
 const relay = @import("relay.zig");
 const target = @import("target.zig");
@@ -15,32 +17,12 @@ const tty = @import("tty.zig");
 const crypto_ss = @import("crypto_ss.zig");
 const wire = @import("wire.zig");
 const local = @import("proto/local.zig");
-const proto_device = @import("proto/device.zig");
 const proto_term = @import("proto/terminal.zig");
 
 const log = std.log.scoped(.cmd_session);
 
-/// Strips spaces/hyphens only if the stripped result is a 9-digit ToDesk device code.
-pub fn normalizeDeviceQuery(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
-    var digits: [16]u8 = undefined;
-    var n: usize = 0;
-    for (raw) |c| {
-        if (c == ' ' or c == '-') continue;
-        if (!std.ascii.isDigit(c) or n >= 9) return raw;
-        digits[n] = c;
-        n += 1;
-    }
-    if (n == 9) return arena.dupe(u8, digits[0..9]);
-    return raw;
-}
-
-pub fn isDirectDeviceCode(s: []const u8) bool {
-    if (s.len != 9) return false;
-    for (s) |c| {
-        if (!std.ascii.isDigit(c)) return false;
-    }
-    return true;
-}
+pub const normalizeDeviceQuery = target.normalizeDeviceQuery;
+pub const isDirectDeviceCode = target.isDirectDeviceCode;
 
 pub const ResolveOpts = struct {
     raw_query: []const u8,
@@ -49,6 +31,47 @@ pub const ResolveOpts = struct {
     cli_pass: ?[]const u8 = null,
     pass_stdin: bool = false,
 };
+
+/// Parses shared `--user`, `--team`, `-p`/`--password`, `--password-stdin` flags.
+/// Returns `true` if `args[i.*]` was consumed, `false` if unknown, or `error.Usage` after `app.fail(.usage, ...)`.
+pub fn parseTargetFlag(app: *App, opts: *ResolveOpts, args: []const [:0]const u8, i: *usize) error{Usage}!bool {
+    const a = args[i.*];
+    if (eql(a, "--password-stdin")) {
+        opts.pass_stdin = true;
+        return true;
+    }
+    if (isFlag(a, "--password", "-p")) {
+        i.* += 1;
+        if (i.* >= args.len) {
+            _ = app.fail(.usage, "missing argument after {s}", .{a});
+            return error.Usage;
+        }
+        opts.cli_pass = args[i.*];
+        return true;
+    }
+    if (eql(a, "--user")) {
+        i.* += 1;
+        if (i.* >= args.len) {
+            _ = app.fail(.usage, "missing argument after --user", .{});
+            return error.Usage;
+        }
+        opts.cli_user = args[i.*];
+        return true;
+    }
+    if (eql(a, "--team")) {
+        i.* += 1;
+        if (i.* >= args.len) {
+            _ = app.fail(.usage, "missing argument after --team", .{});
+            return error.Usage;
+        }
+        opts.team_id = std.fmt.parseInt(i32, args[i.*], 10) catch {
+            _ = app.fail(.usage, "invalid numeric team id: {s}", .{args[i.*]});
+            return error.Usage;
+        };
+        return true;
+    }
+    return false;
+}
 
 pub const ResolvedTarget = struct {
     ipc_addr: []const u8,
@@ -118,30 +141,26 @@ pub fn resolveTarget(app: *App, opts: ResolveOpts) !TargetResolution {
         defer client.close();
 
         const auth_info = try client.handshakeAuth(app.arena);
-        const resolved_uid_str = if (explicit_user)
-            initial_uid_str
-        else
-            app.resolveUserId(cfg, auth_info.device_id);
-        const uid = if (resolved_uid_str.len != 0)
-            std.fmt.parseInt(u64, resolved_uid_str, 10) catch uid_hint
-        else
-            uid_hint;
-
-        const req = try proto_device.encodeGetDeviceListReq(app.gpa, uid, 0, opts.team_id, 0);
-        defer app.gpa.free(req);
-        try client.sendFrame(req);
-
-        const resp = client.recvCenterNotify() catch |err| {
-            if (can_use_device_code and err == error.EndOfStream) {
-                external_device = true;
-                break :lookup;
-            }
-            return .{ .exit = app.fail(.connect, "failed reading device list response: {t}", .{err}) };
+        const uid = if (explicit_user or auth_info.device_id.len == 0)
+            uid_hint
+        else blk: {
+            const resolved_uid_str = app.resolveUserId(cfg, auth_info.device_id);
+            break :blk if (resolved_uid_str.len != 0)
+                std.fmt.parseInt(u64, resolved_uid_str, 10) catch uid_hint
+            else
+                uid_hint;
         };
-        defer app.gpa.free(resp);
 
-        const devices = proto_device.parseDeviceListResp(app.arena, resp) catch |err| switch (err) {
-            error.NotSignedIn => {
+        const devices = switch (try target.fetchDevices(app, &client, uid, opts.team_id)) {
+            .ok => |devs| devs,
+            .end_of_stream => {
+                if (can_use_device_code) {
+                    external_device = true;
+                    break :lookup;
+                }
+                return .{ .exit = app.fail(.connect, "failed reading device list response: EndOfStream", .{}) };
+            },
+            .not_signed_in => {
                 if (can_use_device_code) {
                     external_device = true;
                     break :lookup;
@@ -152,42 +171,21 @@ pub fn resolveTarget(app: *App, opts: ResolveOpts) !TargetResolution {
                     .{ local.center_code.not_signed_in, uid },
                 ) };
             },
-            error.RemoteError => {
-                if (local.parseErrorResp(resp)) |e| {
-                    return .{ .exit = app.fail(.remote, "remote error code {d}: {s}", .{ e.code, e.message }) };
-                }
-                return .{ .exit = app.fail(.remote, "remote error", .{}) };
-            },
-            else => return .{ .exit = app.fail(.other, "cannot parse device list response: {t}", .{err}) },
+            .exit => |code| return .{ .exit = code },
         };
 
-        const resolved = try target.resolveDevice(app.arena, devices, cfg.aliases, query);
-        switch (resolved) {
+        switch (try target.matchDevice(app, devices, cfg.aliases, opts.raw_query, query, false)) {
             .not_found => {
                 if (!direct_code) {
                     return .{ .exit = app.fail(.no_device, "device not found: {s}", .{opts.raw_query}) };
                 }
                 external_device = true;
             },
-            .offline => |d| return .{ .exit = app.fail(.no_device, "device is offline: {s} ({s})", .{
-                d.id,
-                if (d.alias.len != 0) d.alias else "-",
-            }) },
-            .ambiguous => |cands| {
-                try app.err.print("ambiguous device '{s}'; candidates:\n", .{opts.raw_query});
-                for (cands) |c| {
-                    try app.err.print("  {s}\t{s}\t{s}\n", .{
-                        c.id,
-                        if (c.alias.len != 0) c.alias else "-",
-                        if (c.online) "online" else "offline",
-                    });
-                }
-                return .{ .exit = .usage };
-            },
-            .matched => |d| {
+            .ok => |d| {
                 target_id = d.id;
                 target_alias = d.alias;
             },
+            .exit => |code| return .{ .exit = code },
         }
     } else {
         external_device = true;
@@ -211,30 +209,20 @@ pub const Event = union(enum) {
     closed: void,
 };
 
-pub const SessionError = error{
-    InvalidPassword,
-    AccessDenied,
-    VersionMismatch,
-    AuthFailed,
-};
-
 pub const OpenResult = union(enum) {
     ok: Session,
     exit: Exit,
 };
 
-fn recvCmdTicketResponse(client: *ipc.Client) ![]u8 {
-    for (0..64) |_| {
-        const frame = try client.recvFrame();
-        if (local.parseCenterNotify(frame)) |notify| {
-            if (notify.msg_id == local.center_msg.cmd_conn_res or local.parseErrorResp(frame) != null) {
-                return frame;
-            }
-            log.debug("skipping Center message {d} while waiting for CMD ticket", .{notify.msg_id});
-        }
-        client.gpa.free(frame);
-    }
-    return error.UnexpectedResponse;
+fn matchCmdTicket(_: void, frame: []const u8) bool {
+    const notify = local.parseCenterNotify(frame) orelse return false;
+    if (notify.msg_id == local.center_msg.cmd_conn_res or local.parseErrorResp(frame) != null) return true;
+    log.debug("skipping Center message {d} while waiting for CMD ticket", .{notify.msg_id});
+    return false;
+}
+
+pub fn recvCmdTicketResponse(client: *ipc.Client) ![]u8 {
+    return client.recvMatching({}, matchCmdTicket);
 }
 
 const AuthAttempt = union(enum) {
@@ -248,6 +236,7 @@ pub const Session = struct {
     io: Io,
     relay_client: relay.Client,
     master_key: [crypto_ss.key_len]u8,
+    csprng: std.Random.DefaultCsprng,
     target_id: []const u8,
     target_alias: []const u8,
     external_device: bool,
@@ -256,7 +245,6 @@ pub const Session = struct {
     host_version: []const u8 = "",
     support_raw_terminal: bool = false,
     write_lock: Io.Mutex = .init,
-    peer_data_prefixed: bool = false,
 
     pub fn open(app: *App, info: ResolvedTarget, retry_password: ?*const fn (*App) anyerror!?[]const u8) !OpenResult {
         var current = info;
@@ -325,7 +313,12 @@ pub const Session = struct {
             ticket.relay_host, ticket.relay_port, rc.relay_fd, rc.peer_fd,
         });
 
-        var master_key = try crypto_ss.masterKeyForAuth(app.gpa, info.password orelse "", info.target_id);
+        var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
+        app.io.random(&seed);
+        var csprng = std.Random.DefaultCsprng.init(seed);
+        defer std.crypto.secureZero(u8, &seed);
+
+        var master_key = crypto_ss.masterKeyForAuth(info.password orelse "", info.target_id);
         defer std.crypto.secureZero(u8, &master_key);
 
         const auth_plain = try proto_term.encodeClientAuthRequest(app.gpa, .{
@@ -338,7 +331,7 @@ pub const Session = struct {
             app.gpa.free(auth_plain);
         }
 
-        const auth_enc = try crypto_ss.encryptPacket(app.gpa, app.io, master_key, auth_plain);
+        const auth_enc = try crypto_ss.encryptPacketWithRandom(app.gpa, csprng.random(), master_key, auth_plain);
         defer app.gpa.free(auth_enc);
 
         rc.sendPeerAuth(auth_enc) catch |err| {
@@ -377,7 +370,7 @@ pub const Session = struct {
                                 break :blk pt;
                             } else |_| {}
                         }
-                        // Fallback for unencrypted AuthResult errors (e.g. status=3 invalid_password).
+                        // Fallback ONLY for unencrypted error AuthResult (e.g. status=3 invalid_password).
                         break :blk prefixed.payload;
                     };
 
@@ -389,26 +382,22 @@ pub const Session = struct {
                     };
                     const first_nul = std.mem.indexOfScalar(u8, ar.session_key, 0);
                     const key_cstr = if (first_nul) |idx| ar.session_key[0..idx] else ar.session_key;
-                    const key_ascii = blk: {
-                        for (key_cstr) |b| {
-                            if (b < 0x20 or b > 0x7e) break :blk false;
-                        }
-                        break :blk true;
-                    };
-                    log.debug("auth status={d} host_os={d} host_name={s} host_ver={s} raw_term={} key_len={d} key_ascii={} key_nul={?d}", .{
+                    log.debug("auth status={d} host_os={d} host_name={s} host_ver={s} raw_term={} key_len={d} key_nul={?d}", .{
                         @backingInt(ar.status),
                         ar.host_os,
                         ar.host_name,
                         ar.host_version,
                         ar.support_raw_terminal,
                         ar.session_key.len,
-                        key_ascii,
                         first_nul,
                     });
 
                     switch (ar.status) {
                         .ok => {
-                            if (ar.session_key.len != 0) {
+                            if (decrypted_buf == null) {
+                                return .{ .exit = app.fail(.remote, "rejected unencrypted auth success from {s}", .{info.target_id}) };
+                            }
+                            if (key_cstr.len != 0) {
                                 master_key = crypto_ss.evpBytesToKey(key_cstr);
                             }
                             keep_relay = true;
@@ -417,6 +406,7 @@ pub const Session = struct {
                                 .io = app.io,
                                 .relay_client = rc,
                                 .master_key = master_key,
+                                .csprng = csprng,
                                 .target_id = info.target_id,
                                 .target_alias = info.target_alias,
                                 .external_device = info.external_device,
@@ -439,7 +429,9 @@ pub const Session = struct {
     }
 
     pub fn close(s: *Session) void {
+        const locked = if (s.write_lock.lock(s.io)) |_| true else |_| false;
         s.relay_client.disconnectPeer();
+        if (locked) s.write_lock.unlock(s.io);
         std.crypto.secureZero(u8, &s.master_key);
         s.relay_client.close();
     }
@@ -449,37 +441,21 @@ pub const Session = struct {
     }
 
     fn sendEncryptedPeerData(s: *Session, kind: []const u8, plain: []const u8) !void {
-        const enc = try crypto_ss.encryptPacket(s.gpa, s.io, s.master_key, plain);
-        defer s.gpa.free(enc);
-
-        log.debug("send peer_data kind={s} prefixed={} plain_len={d} enc_len={d}", .{
-            kind, s.peer_data_prefixed, plain.len, enc.len,
-        });
+        // Lock covers both csprng.random() and relay_client write serialization.
         try s.write_lock.lock(s.io);
         defer s.write_lock.unlock(s.io);
-        if (s.peer_data_prefixed) {
-            try s.relay_client.sendPrefixedPeerFrame(.peer_data, s.relay_client.peer_fd, enc);
-        } else {
-            try s.relay_client.sendPeerData(enc);
-        }
+
+        const enc = try crypto_ss.encryptPacketWithRandom(s.gpa, s.csprng.random(), s.master_key, plain);
+        defer s.gpa.free(enc);
+
+        log.debug("send peer_data kind={s} plain_len={d} enc_len={d}", .{ kind, plain.len, enc.len });
+        try s.relay_client.sendPeerData(enc);
     }
 
     pub fn sendCmdText(s: *Session, text: []const u8, flag: bool) !void {
         const c2h = try proto_term.encodeClientCmdText(s.gpa, text, flag);
         defer s.gpa.free(c2h);
         try s.sendEncryptedPeerData("text", c2h);
-    }
-
-    pub fn sendCmdCommand(s: *Session, cmd_code: u32, flag: bool) !void {
-        const c2h = try proto_term.encodeClientCmdCommand(s.gpa, cmd_code, flag);
-        defer s.gpa.free(c2h);
-        try s.sendEncryptedPeerData("command", c2h);
-    }
-
-    pub fn sendCmdPayload(s: *Session, kind: u32, data: []const u8) !void {
-        const c2h = try proto_term.encodeClientCmdPayload(s.gpa, kind, data);
-        defer s.gpa.free(c2h);
-        try s.sendEncryptedPeerData("payload", c2h);
     }
 
     pub fn sendHeartbeat(s: *Session) !void {
@@ -510,49 +486,63 @@ pub const Session = struct {
                         log.debug("peer_data decrypt failed ({t}, peer_fd={d}, len={d})", .{ err, prefixed.peer_fd, prefixed.payload.len });
                         continue;
                     };
-                    defer s.gpa.free(pt);
-
-                    var field_buf: [128]u8 = undefined;
-                    var fbs = std.Io.Writer.fixed(&field_buf);
-                    var fit = wire.Iterator.init(pt);
-                    var count: usize = 0;
-                    while (fit.next() catch null) |fld| {
-                        if (count < 16) {
-                            if (count > 0) fbs.writeByte(',') catch {};
-                            fbs.print("{d}", .{fld.number}) catch {};
-                        }
-                        count += 1;
+                    defer {
+                        std.crypto.secureZero(u8, pt);
+                        s.gpa.free(pt);
                     }
-                    log.debug("h2c pt_len={d} peer_fd={d} fields=[{s}] (total={d})", .{
-                        pt.len, prefixed.peer_fd, fbs.buffered(), count,
-                    });
+
+                    if (app_mod.log_level == .debug) {
+                        var field_buf: [128]u8 = undefined;
+                        var fbs = std.Io.Writer.fixed(&field_buf);
+                        var fit = wire.Iterator.init(pt);
+                        var count: usize = 0;
+                        while (fit.next() catch null) |fld| {
+                            if (count < 16) {
+                                if (count > 0) fbs.writeByte(',') catch {};
+                                fbs.print("{d}", .{fld.number}) catch {};
+                            }
+                            count += 1;
+                        }
+                        log.debug("h2c pt_len={d} peer_fd={d} fields=[{s}] (total={d})", .{
+                            pt.len, prefixed.peer_fd, fbs.buffered(), count,
+                        });
+                    }
 
                     const h2c = proto_term.parseHostToClient(arena, pt) catch |err| {
                         log.debug("h2c parse failed ({t}, pt_len={d})", .{ err, pt.len });
                         continue;
                     };
+                    var single: []const u8 = "";
                     var out_buf: std.ArrayList(u8) = .empty;
+                    const pushSlice = struct {
+                        fn add(a: Allocator, first: *[]const u8, list: *std.ArrayList(u8), data: []const u8) !void {
+                            if (data.len == 0) return;
+                            if (list.items.len == 0 and first.*.len == 0) {
+                                first.* = data;
+                            } else {
+                                if (list.items.len == 0) try list.appendSlice(a, first.*);
+                                try list.appendSlice(a, data);
+                            }
+                        }
+                    }.add;
+
                     if (h2c.cmd_packet) |cp| {
-                        log.debug("h2c cmd_packet type={d} text_len={d} has_payload={} has_pty_sess={} has_pty_stream={}", .{
+                        log.debug("h2c cmd_packet type={d} text_len={d} has_payload={} has_pty_stream={}", .{
                             cp.packet_type,
                             cp.text.len,
                             cp.payload != null,
-                            cp.pty_session != null,
                             cp.pty_stream != null,
                         });
-                        if (cp.text.len != 0) try out_buf.appendSlice(arena, cp.text);
-                        if (cp.payload) |p| {
-                            if (p.data.len != 0) try out_buf.appendSlice(arena, p.data);
-                        }
-                        if (cp.pty_stream) |ps| {
-                            if (ps.data.len != 0) try out_buf.appendSlice(arena, ps.data);
-                        }
+                        try pushSlice(arena, &single, &out_buf, cp.text);
+                        if (cp.payload) |p| try pushSlice(arena, &single, &out_buf, p.data);
+                        if (cp.pty_stream) |ps| try pushSlice(arena, &single, &out_buf, ps.data);
                     }
                     if (h2c.text_event) |te| {
                         log.debug("h2c text_event len={d} extra_len={d} flag={d}", .{ te.text.len, te.extra.len, te.flag });
-                        if (te.text.len != 0) try out_buf.appendSlice(arena, te.text);
+                        try pushSlice(arena, &single, &out_buf, te.text);
                     }
                     if (out_buf.items.len != 0) return .{ .output = out_buf.items };
+                    if (single.len != 0) return .{ .output = single };
                 },
                 else => {},
             }

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `todeskcli status [--json]` (spec §3.4, §5.2).
-const std = @import("std");
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const Exit = app_mod.Exit;
@@ -67,8 +66,16 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             defer app.gpa.free(resp);
             if (local.parseErrorResp(resp)) |e| {
                 logged_in = (e.code != local.center_code.not_signed_in);
-            } else if (local.parseCenterNotify(resp) != null) {
-                logged_in = true;
+            } else if (local.parseCenterNotify(resp)) |notify| {
+                if (notify.msg_id == local.center_msg.port_mapping_connect_resp) {
+                    if (portmap.parseInnerError(notify.payload)) |ie| {
+                        logged_in = (ie.code != local.center_code.not_signed_in);
+                    } else {
+                        logged_in = true;
+                    }
+                } else {
+                    logged_in = true;
+                }
             }
         } else |_| {}
     }

@@ -17,19 +17,8 @@ const Win32 = struct {
     const ENABLE_VIRTUAL_TERMINAL_INPUT: windows.DWORD = 0x0200;
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: windows.DWORD = 0x0004;
 
-    const SMALL_RECT = extern struct { Left: i16, Top: i16, Right: i16, Bottom: i16 };
-    const COORD = extern struct { X: i16, Y: i16 };
-    const CONSOLE_SCREEN_BUFFER_INFO = extern struct {
-        dwSize: COORD,
-        dwCursorPosition: COORD,
-        wAttributes: u16,
-        srWindow: SMALL_RECT,
-        dwMaximumWindowSize: COORD,
-    };
-
     extern "kernel32" fn GetConsoleMode(hConsoleHandle: windows.HANDLE, lpMode: *windows.DWORD) callconv(.winapi) windows.BOOL;
     extern "kernel32" fn SetConsoleMode(hConsoleHandle: windows.HANDLE, dwMode: windows.DWORD) callconv(.winapi) windows.BOOL;
-    extern "kernel32" fn GetConsoleScreenBufferInfo(hConsoleOutput: windows.HANDLE, lpConsoleScreenBufferInfo: *CONSOLE_SCREEN_BUFFER_INFO) callconv(.winapi) windows.BOOL;
     extern "kernel32" fn SetConsoleOutputCP(wCodePageID: windows.UINT) callconv(.winapi) windows.BOOL;
     extern "kernel32" fn SetConsoleCP(wCodePageID: windows.UINT) callconv(.winapi) windows.BOOL;
     extern "kernel32" fn FlushConsoleInputBuffer(hConsoleInput: windows.HANDLE) callconv(.winapi) windows.BOOL;
@@ -152,11 +141,11 @@ pub const Raw = if (is_windows) struct {
     }
 };
 
-/// Reads a single password line from stdin (disabling terminal echo when stdin is a TTY).
-pub fn readPassword(arena: Allocator, io: Io, err_w: *Io.Writer, prompt: []const u8) ![]const u8 {
-    const stdin = Io.File.stdin();
-    const is_tty = stdin.isTty(io) catch false;
-    const saved: ?Raw = if (is_tty) try Raw.noEcho(stdin.handle) else null;
+/// Reads a single password line from `file` (disabling terminal echo when `file` is a TTY).
+/// Uses unbuffered reads so subsequent lines on piped stdin are preserved untouched.
+pub fn readPasswordFromFile(arena: Allocator, io: Io, file: Io.File, err_w: *Io.Writer, prompt: []const u8) ![]const u8 {
+    const is_tty = file.isTty(io) catch false;
+    const saved: ?Raw = if (is_tty) try Raw.noEcho(file.handle) else null;
     defer if (saved) |s| {
         s.restore();
         err_w.writeByte('\n') catch {};
@@ -167,38 +156,23 @@ pub fn readPassword(arena: Allocator, io: Io, err_w: *Io.Writer, prompt: []const
         try err_w.flush();
     }
 
-    var rbuf: [256]u8 = undefined;
-    var r = stdin.readerStreaming(io, &rbuf);
+    var one: [1]u8 = undefined;
+    var r = file.readerStreaming(io, &one);
     var line: std.ArrayList(u8) = .empty;
-    while (line.items.len < 256) {
+    while (true) {
         const byte = r.interface.takeByte() catch |err| switch (err) {
             error.EndOfStream => break,
             else => return r.err orelse err,
         };
         if (byte == '\n') break;
-        if (byte != '\r') try line.append(arena, byte);
+        if (byte != '\r' and line.items.len < 256) try line.append(arena, byte);
     }
     return line.items;
 }
 
-/// Returns `{ cols, rows }` of the attached terminal, falling back to `80x24`.
-pub fn size() [2]u16 {
-    if (is_windows) {
-        var info: Win32.CONSOLE_SCREEN_BUFFER_INFO = undefined;
-        if (Win32.GetConsoleScreenBufferInfo(Io.File.stdout().handle, &info) != .FALSE) {
-            const cols = @as(i32, info.srWindow.Right) - @as(i32, info.srWindow.Left) + 1;
-            const rows = @as(i32, info.srWindow.Bottom) - @as(i32, info.srWindow.Top) + 1;
-            if (cols > 0 and rows > 0) return .{ @intCast(cols), @intCast(rows) };
-        }
-        return .{ 80, 24 };
-    }
-    var ws: posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
-    const ok = if (builtin.os.tag == .linux)
-        linux.errno(linux.ioctl(0, linux.T.IOCGWINSZ, @intFromPtr(&ws))) == .SUCCESS
-    else
-        std.c.ioctl(0, posix.T.IOCGWINSZ, @intFromPtr(&ws)) == 0;
-    if (ok and ws.col != 0 and ws.row != 0) return .{ ws.col, ws.row };
-    return .{ 80, 24 };
+/// Reads a single password line from stdin (disabling terminal echo when stdin is a TTY).
+pub fn readPassword(arena: Allocator, io: Io, err_w: *Io.Writer, prompt: []const u8) ![]const u8 {
+    return readPasswordFromFile(arena, io, Io.File.stdin(), err_w, prompt);
 }
 
 /// SSH-style escape sequence state machine (`~.` to detach, `~~` for literal `~`, `~?` for help).
@@ -213,18 +187,24 @@ pub const EscapeFilter = struct {
         help,
     };
 
-    pub fn feed(f: *EscapeFilter, input: []const u8, out: *std.ArrayList(u8), gpa: Allocator) Allocator.Error!Event {
+    pub const Step = struct {
+        event: Event,
+        consumed: usize,
+    };
+
+    /// Processes up to the next `.detach`/`.help` event or end of `input`.
+    pub fn feed(f: *EscapeFilter, input: []const u8, out: *std.ArrayList(u8), gpa: Allocator) Allocator.Error!Step {
         const esc = f.escape orelse {
             try out.appendSlice(gpa, input);
-            return .none;
+            return .{ .event = .none, .consumed = input.len };
         };
-        for (input) |c| {
+        for (input, 0..) |c, idx| {
             if (f.pending_escape) {
                 f.pending_escape = false;
-                if (c == '.') return .detach;
+                if (c == '.') return .{ .event = .detach, .consumed = idx + 1 };
                 if (c == '?') {
                     f.at_line_start = false;
-                    return .help;
+                    return .{ .event = .help, .consumed = idx + 1 };
                 }
                 if (c == esc) {
                     try out.append(gpa, esc);
@@ -243,7 +223,7 @@ pub const EscapeFilter = struct {
             try out.append(gpa, c);
             f.at_line_start = (c == '\r' or c == '\n');
         }
-        return .none;
+        return .{ .event = .none, .consumed = input.len };
     }
 };
 
@@ -257,32 +237,36 @@ test "EscapeFilter handles ~., ~~, ~?, mid-line ~., split reads, and disabled mo
 
     // Line-start ~. triggers detach
     var f1: EscapeFilter = .{};
-    try testing.expectEqual(EscapeFilter.Event.detach, try f1.feed("~.", &out, testing.allocator));
+    const s1 = try f1.feed("~.", &out, testing.allocator);
+    try testing.expectEqual(EscapeFilter.Event.detach, s1.event);
+    try testing.expectEqual(@as(usize, 2), s1.consumed);
     try testing.expectEqual(@as(usize, 0), out.items.len);
 
     // Split across chunks
     out.clearRetainingCapacity();
     var f2: EscapeFilter = .{};
-    try testing.expectEqual(EscapeFilter.Event.none, try f2.feed("cmd\r~", &out, testing.allocator));
+    const s2a = try f2.feed("cmd\r~", &out, testing.allocator);
+    try testing.expectEqual(EscapeFilter.Event.none, s2a.event);
     try testing.expectEqualStrings("cmd\r", out.items);
     out.clearRetainingCapacity();
-    try testing.expectEqual(EscapeFilter.Event.detach, try f2.feed(".", &out, testing.allocator));
+    const s2b = try f2.feed(".", &out, testing.allocator);
+    try testing.expectEqual(EscapeFilter.Event.detach, s2b.event);
 
-    // Mid-line a~. passes straight through; ~~ collapses to ~; ~x forwards ~x; ~? yields help
+    // Mid-line a~. passes straight through; ~~ collapses to ~; ~x forwards ~x; ~? yields help without dropping tail
     out.clearRetainingCapacity();
     var f3: EscapeFilter = .{};
-    try testing.expectEqual(EscapeFilter.Event.none, try f3.feed("a~.\n~~\r~x\n", &out, testing.allocator));
+    try testing.expectEqual(EscapeFilter.Event.none, (try f3.feed("a~.\n~~\r~x\n", &out, testing.allocator)).event);
     try testing.expectEqualStrings("a~.\n~\r~x\n", out.items);
-    try testing.expectEqual(EscapeFilter.Event.help, try f3.feed("~?", &out, testing.allocator));
+    out.clearRetainingCapacity();
+    const s3 = try f3.feed("~?tail\r", &out, testing.allocator);
+    try testing.expectEqual(EscapeFilter.Event.help, s3.event);
+    try testing.expectEqual(@as(usize, 2), s3.consumed);
+    try testing.expectEqual(EscapeFilter.Event.none, (try f3.feed("~?tail\r"[s3.consumed..], &out, testing.allocator)).event);
+    try testing.expectEqualStrings("tail\r", out.items);
 
     // Disabled escape passes everything verbatim
     out.clearRetainingCapacity();
     var f4: EscapeFilter = .{ .escape = null };
-    try testing.expectEqual(EscapeFilter.Event.none, try f4.feed("~.", &out, testing.allocator));
+    try testing.expectEqual(EscapeFilter.Event.none, (try f4.feed("~.", &out, testing.allocator)).event);
     try testing.expectEqualStrings("~.", out.items);
-}
-
-test "size returns non-zero terminal dimensions" {
-    const s = size();
-    try testing.expect(s[0] > 0 and s[1] > 0);
 }

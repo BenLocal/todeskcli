@@ -55,6 +55,50 @@ fn readTcpFrame(gpa: Allocator, stream: net.Stream, io: Io) ![]u8 {
     return out;
 }
 
+fn wrapMsg224(gpa: Allocator, sub_op: u64, inner: []const u8) ![]u8 {
+    var env: wire.Builder = .init(gpa);
+    defer env.deinit();
+    try env.int(1, sub_op);
+    try env.bytes(2, inner);
+
+    var notify: wire.Builder = .init(gpa);
+    defer notify.deinit();
+    try notify.int(1, local.center_msg.port_mapping_connect_resp);
+    try notify.bytes(3, env.buf.items);
+    return local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+}
+
+fn sendMuxForward(conn: net.Stream, io: Io, gpa: Allocator, op: transport.MuxOp, stream_id: u32, payload: []const u8) !void {
+    const mux = try transport.encodeMuxFrame(gpa, op, stream_id, payload);
+    defer gpa.free(mux);
+    const fm = try forward.encodeForwardMsg(gpa, 1, mux, 0);
+    defer gpa.free(fm);
+    try relay.TestServer.writeFrame(conn, io, .forward_msg, fm);
+}
+
+const LoopbackListener = struct {
+    srv: net.Server,
+    addr_buf: [64]u8 = undefined,
+    addr_len: usize = 0,
+
+    fn init(io: Io) !LoopbackListener {
+        var out: LoopbackListener = .{
+            .srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true }),
+        };
+        const slice = try std.fmt.bufPrint(&out.addr_buf, "127.0.0.1:{d}", .{out.srv.socket.address.getPort()});
+        out.addr_len = slice.len;
+        return out;
+    }
+
+    fn addr(self: *const LoopbackListener) []const u8 {
+        return self.addr_buf[0..self.addr_len];
+    }
+
+    fn deinit(self: *LoopbackListener, io: Io) void {
+        self.srv.deinit(io);
+    }
+};
+
 fn sendNotSignedIn(gpa: Allocator, conn: net.Stream, io: Io) !void {
     var result_msg: wire.Builder = .init(gpa);
     defer result_msg.deinit();
@@ -144,17 +188,7 @@ fn fakeServiceWithRelay(srv: *net.Server, io: Io, gpa: Allocator, mode: Mode, re
                         try inner.bytes(2, "请登录被控相同账号后连接");
                         try inner.int(3, 20);
 
-                        var env: wire.Builder = .init(gpa);
-                        defer env.deinit();
-                        try env.int(1, 20);
-                        try env.bytes(2, inner.buf.items);
-
-                        var notify: wire.Builder = .init(gpa);
-                        defer notify.deinit();
-                        try notify.int(1, local.center_msg.port_mapping_connect_resp);
-                        try notify.bytes(3, env.buf.items);
-
-                        const resp = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+                        const resp = try wrapMsg224(gpa, 20, inner.buf.items);
                         defer gpa.free(resp);
                         try writeTcpFrame(conn, io, resp);
                     },
@@ -166,17 +200,7 @@ fn fakeServiceWithRelay(srv: *net.Server, io: Io, gpa: Allocator, mode: Mode, re
                             try res.int(2, relay_port);
                             try res.bytes(3, "cer-pm-e2e");
 
-                            var env: wire.Builder = .init(gpa);
-                            defer env.deinit();
-                            try env.int(1, 20);
-                            try env.bytes(2, res.buf.items);
-
-                            var notify: wire.Builder = .init(gpa);
-                            defer notify.deinit();
-                            try notify.int(1, local.center_msg.port_mapping_connect_resp);
-                            try notify.bytes(3, env.buf.items);
-
-                            const resp = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+                            const resp = try wrapMsg224(gpa, 20, res.buf.items);
                             defer gpa.free(resp);
                             try writeTcpFrame(conn, io, resp);
                         } else {
@@ -230,17 +254,7 @@ fn fakeServiceWithRelay(srv: *net.Server, io: Io, gpa: Allocator, mode: Mode, re
                         try list_res.bytes(4, dev);
                         try list_res.bytes(5, rule.buf.items);
 
-                        var env: wire.Builder = .init(gpa);
-                        defer env.deinit();
-                        try env.int(1, 20041);
-                        try env.bytes(2, list_res.buf.items);
-
-                        var notify: wire.Builder = .init(gpa);
-                        defer notify.deinit();
-                        try notify.int(1, local.center_msg.port_mapping_connect_resp);
-                        try notify.bytes(3, env.buf.items);
-
-                        const resp = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+                        const resp = try wrapMsg224(gpa, 20041, list_res.buf.items);
                         defer gpa.free(resp);
                         try writeTcpFrame(conn, io, resp);
                     },
@@ -265,17 +279,7 @@ fn fakeServiceWithRelay(srv: *net.Server, io: Io, gpa: Allocator, mode: Mode, re
                         try mut_res.int(1, 0);
                         try mut_res.bytes(3, created_rule.buf.items);
 
-                        var env: wire.Builder = .init(gpa);
-                        defer env.deinit();
-                        try env.int(1, 20042);
-                        try env.bytes(2, mut_res.buf.items);
-
-                        var notify: wire.Builder = .init(gpa);
-                        defer notify.deinit();
-                        try notify.int(1, local.center_msg.port_mapping_connect_resp);
-                        try notify.bytes(3, env.buf.items);
-
-                        const resp = try local.encodeOuterBytes(gpa, local.server_field.center_notify, notify.buf.items);
+                        const resp = try wrapMsg224(gpa, 20042, mut_res.buf.items);
                         defer gpa.free(resp);
                         try writeTcpFrame(conn, io, resp);
                     },
@@ -366,6 +370,49 @@ fn invokeCli(io: Io, gpa: Allocator, ipc_addr: []const u8, argv: []const [:0]con
     };
 }
 
+fn runCliWithIpc(
+    io: Io,
+    gpa: Allocator,
+    ipc_srv: *LoopbackListener,
+    mode: Mode,
+    argv: []const [:0]const u8,
+) !RunResult {
+    var server_task = try io.concurrent(fakeServiceOnce, .{ &ipc_srv.srv, io, gpa, mode });
+    const res = try invokeCli(io, gpa, ipc_srv.addr(), argv);
+    errdefer res.deinit(gpa);
+    try server_task.await(io);
+    return res;
+}
+
+fn runCliWithRelay(
+    io: Io,
+    gpa: Allocator,
+    ipc_srv: *LoopbackListener,
+    conns: usize,
+    peer_opts: FakePeerOpts,
+    argv: []const [:0]const u8,
+) !RunResult {
+    var relay_srv = try relay.TestServer.init(io);
+    defer relay_srv.deinit(io);
+    var relay_task = try io.concurrent(serveEncryptedPeerOnce, .{ &relay_srv, io, gpa, peer_opts });
+    var relay_done = false;
+    defer if (!relay_done) {
+        relay_task.cancel(io) catch {};
+    };
+    var server_task = try io.concurrent(fakeServiceWithRelay, .{ &ipc_srv.srv, io, gpa, .signed_in, relay_srv.port(), conns });
+    var server_done = false;
+    defer if (!server_done) {
+        server_task.cancel(io) catch {};
+    };
+    const res = try invokeCli(io, gpa, ipc_srv.addr(), argv);
+    errdefer res.deinit(gpa);
+    try server_task.await(io);
+    server_done = true;
+    try relay_task.await(io);
+    relay_done = true;
+    return res;
+}
+
 test "E2E: device list without user_id returns Exit.usage (2)" {
     const res = try invokeCli(testing.io, testing.allocator, "127.0.0.1:1", &.{ "device", "list" });
     defer res.deinit(testing.allocator);
@@ -375,16 +422,11 @@ test "E2E: device list without user_id returns Exit.usage (2)" {
 
 test "E2E: device list returns Exit.not_signed_in (3) on Center 10027" {
     const io = testing.io;
-    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
-    defer srv.deinit(io);
+    var ipc_srv = try LoopbackListener.init(io);
+    defer ipc_srv.deinit(io);
 
-    var addr_buf: [64]u8 = undefined;
-    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
-
-    var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .not_signed_in });
-    const res = try invokeCli(io, testing.allocator, addr, &.{ "device", "list", "--user", "10001", "--json" });
+    const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .not_signed_in, &.{ "device", "list", "--user", "10001", "--json" });
     defer res.deinit(testing.allocator);
-    try server_task.await(io);
 
     try testing.expectEqual(Exit.not_signed_in, res.exit);
     try testing.expectEqualStrings("", res.stdout);
@@ -393,16 +435,11 @@ test "E2E: device list returns Exit.not_signed_in (3) on Center 10027" {
 
 test "E2E: device list returns valid JSON when signed in" {
     const io = testing.io;
-    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
-    defer srv.deinit(io);
+    var ipc_srv = try LoopbackListener.init(io);
+    defer ipc_srv.deinit(io);
 
-    var addr_buf: [64]u8 = undefined;
-    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
-
-    var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
-    const res = try invokeCli(io, testing.allocator, addr, &.{ "dev", "ls", "--user", "10001", "-j" });
+    const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .signed_in, &.{ "dev", "ls", "--user", "10001", "-j" });
     defer res.deinit(testing.allocator);
-    try server_task.await(io);
 
     try testing.expectEqual(Exit.ok, res.exit);
 
@@ -417,18 +454,12 @@ test "E2E: device list returns valid JSON when signed in" {
 
 test "E2E: status --json probes via field 170 self-connect and reports unreachable" {
     const io = testing.io;
-    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
-    const port = srv.socket.address.getPort();
-
-    var addr_buf: [64]u8 = undefined;
-    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{port});
+    var ipc_srv = try LoopbackListener.init(io);
 
     // 1. Not signed in
     {
-        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .not_signed_in });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "status", "--json" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .not_signed_in, &.{ "status", "--json" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
 
         try testing.expectEqual(Exit.ok, res.exit);
         const parsed = try std.json.parseFromSlice(cmd_status.StatusInfo, testing.allocator, res.stdout, .{});
@@ -440,10 +471,8 @@ test "E2E: status --json probes via field 170 self-connect and reports unreachab
 
     // 2. Signed in (field 170 self-connect returns msg_id=224 -> logged_in=true)
     {
-        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "status", "--json" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .signed_in, &.{ "status", "--json" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
 
         try testing.expectEqual(Exit.ok, res.exit);
         const parsed = try std.json.parseFromSlice(cmd_status.StatusInfo, testing.allocator, res.stdout, .{});
@@ -454,8 +483,8 @@ test "E2E: status --json probes via field 170 self-connect and reports unreachab
     }
 
     // 3. Closed server -> Exit.connect (5)
-    srv.deinit(io);
-    const down = try invokeCli(io, testing.allocator, addr, &.{ "status", "--json" });
+    ipc_srv.deinit(io);
+    const down = try invokeCli(io, testing.allocator, ipc_srv.addr(), &.{ "status", "--json" });
     defer down.deinit(testing.allocator);
     try testing.expectEqual(Exit.connect, down.exit);
     const parsed_down = try std.json.parseFromSlice(cmd_status.StatusInfo, testing.allocator, down.stdout, .{});
@@ -465,27 +494,20 @@ test "E2E: status --json probes via field 170 self-connect and reports unreachab
 
 test "E2E: debug ipc-probe --connect and --get-devices work against Fake IPC" {
     const io = testing.io;
-    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
-    defer srv.deinit(io);
-
-    var addr_buf: [64]u8 = undefined;
-    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+    var ipc_srv = try LoopbackListener.init(io);
+    defer ipc_srv.deinit(io);
 
     {
-        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "debug", "ipc-probe", "--frames", "5", "--connect", "987123456" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .signed_in, &.{ "debug", "ipc-probe", "--frames", "5", "--connect", "987123456" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
 
         try testing.expectEqual(Exit.ok, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stdout, "CenterNotify: msg_id=224") != null);
     }
 
     {
-        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .not_signed_in });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "debug", "ipc-probe", "--frames", "5", "--user", "10001", "--get-devices" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .not_signed_in, &.{ "debug", "ipc-probe", "--frames", "5", "--user", "10001", "--get-devices" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
 
         try testing.expectEqual(Exit.not_signed_in, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stdout, "received 5 handshake frame(s)") != null);
@@ -546,7 +568,7 @@ fn serveEncryptedPeerOnce(ts: *relay.TestServer, io: Io, gpa: Allocator, opts: F
     const auth_in = try relay.Client.stripPeerPrefix(p_auth.body);
     try testing.expectEqual(@as(u32, 42), auth_in.peer_fd);
 
-    var master_key = try crypto_ss.masterKeyForAuth(gpa, opts.expected_pass, opts.target_id);
+    var master_key = crypto_ss.masterKeyForAuth(opts.expected_pass, opts.target_id);
     defer std.crypto.secureZero(u8, &master_key);
 
     const decrypted = crypto_ss.decryptPacket(gpa, master_key, auth_in.payload) catch {
@@ -658,70 +680,45 @@ fn serveEncryptedPeerOnce(ts: *relay.TestServer, io: Io, gpa: Allocator, opts: F
 
 test "E2E: terminal resolves target device, authenticates over SIP004 relay, and handles passwords cleanly" {
     const io = testing.io;
-    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
-    defer srv.deinit(io);
-
-    var addr_buf: [64]u8 = undefined;
-    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+    var ipc_srv = try LoopbackListener.init(io);
+    defer ipc_srv.deinit(io);
 
     // 1. Offline device -> Exit.no_device (4)
     {
-        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "term", "win-host", "--user", "10001" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .signed_in, &.{ "term", "win-host", "--user", "10001" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
-
         try testing.expectEqual(Exit.no_device, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "offline") != null);
     }
 
     // 2. Unknown device -> Exit.no_device (4)
     {
-        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "terminal", "missing-box", "--user", "10001" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .signed_in, &.{ "terminal", "missing-box", "--user", "10001" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
-
         try testing.expectEqual(Exit.no_device, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "not found") != null);
     }
 
     // 3. Account device -> SIP004 auth + session rekey + encrypted remote output
     {
-        var relay_srv = try relay.TestServer.init(io);
-        defer relay_srv.deinit(io);
-
-        var relay_task = try io.concurrent(serveEncryptedPeerOnce, .{ &relay_srv, io, testing.allocator, FakePeerOpts{
+        const res = try runCliWithRelay(io, testing.allocator, &ipc_srv, 2, .{
             .target_id = "123456789",
             .expected_pass = "",
             .mode = .terminal_greet,
-        } });
-        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, testing.allocator, .signed_in, relay_srv.port(), 2 });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "term", "linux-host", "--user", "10001", "--shell", "auto" });
+        }, &.{ "term", "linux-host", "--user", "10001", "--shell", "auto" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
-        try relay_task.await(io);
-
         try testing.expectEqual(Exit.ok, res.exit);
         try testing.expectEqualStrings("welcome-term\n", res.stdout);
     }
 
     // 4. External 9-digit device code + valid password -> no password leakage
     {
-        var relay_srv = try relay.TestServer.init(io);
-        defer relay_srv.deinit(io);
-
-        var relay_task = try io.concurrent(serveEncryptedPeerOnce, .{ &relay_srv, io, testing.allocator, FakePeerOpts{
+        const res = try runCliWithRelay(io, testing.allocator, &ipc_srv, 1, .{
             .target_id = "234567890",
             .expected_pass = "secret-pass",
             .mode = .terminal_greet,
-        } });
-        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, testing.allocator, .signed_in, relay_srv.port(), 1 });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "terminal", "234 567 890", "-p", "secret-pass" });
+        }, &.{ "terminal", "234 567 890", "-p", "secret-pass" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
-        try relay_task.await(io);
-
         try testing.expectEqual(Exit.ok, res.exit);
         try testing.expectEqualStrings("welcome-term\n", res.stdout);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "secret-pass") == null);
@@ -729,20 +726,12 @@ test "E2E: terminal resolves target device, authenticates over SIP004 relay, and
 
     // 5. External 9-digit device code + wrong password -> Exit.remote (6)
     {
-        var relay_srv = try relay.TestServer.init(io);
-        defer relay_srv.deinit(io);
-
-        var relay_task = try io.concurrent(serveEncryptedPeerOnce, .{ &relay_srv, io, testing.allocator, FakePeerOpts{
+        const res = try runCliWithRelay(io, testing.allocator, &ipc_srv, 1, .{
             .target_id = "234567890",
             .expected_pass = "secret-pass",
             .mode = .terminal_greet,
-        } });
-        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, testing.allocator, .signed_in, relay_srv.port(), 1 });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "terminal", "234 567 890", "-p", "bad-pass" });
+        }, &.{ "terminal", "234 567 890", "-p", "bad-pass" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
-        try relay_task.await(io);
-
         try testing.expectEqual(Exit.remote, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "invalid password") != null);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "bad-pass") == null);
@@ -850,29 +839,19 @@ test "E2E: terminal retries authentication when an interactive password is suppl
 
 test "E2E: exec executes remote commands via encrypted relay, formats JSON, and propagates exit codes" {
     const io = testing.io;
-    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
-    defer srv.deinit(io);
-
-    var addr_buf: [64]u8 = undefined;
-    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+    var ipc_srv = try LoopbackListener.init(io);
+    defer ipc_srv.deinit(io);
 
     // 1. Plain stdout execution
     {
-        var relay_srv = try relay.TestServer.init(io);
-        defer relay_srv.deinit(io);
-
-        var relay_task = try io.concurrent(serveEncryptedPeerOnce, .{ &relay_srv, io, testing.allocator, FakePeerOpts{
+        const res = try runCliWithRelay(io, testing.allocator, &ipc_srv, 1, .{
             .target_id = "234567890",
             .expected_pass = "secret-pass",
             .mode = .exec_echo,
             .exec_output = "fake-user",
             .exec_exit_code = 0,
-        } });
-        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, testing.allocator, .signed_in, relay_srv.port(), 1 });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "exec", "234 567 890", "-p", "secret-pass", "--", "whoami" });
+        }, &.{ "exec", "234 567 890", "-p", "secret-pass", "--", "whoami" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
-        try relay_task.await(io);
 
         try testing.expectEqual(Exit.ok, res.exit);
         try testing.expectEqualStrings("fake-user\n", res.stdout);
@@ -881,21 +860,14 @@ test "E2E: exec executes remote commands via encrypted relay, formats JSON, and 
 
     // 2. Short alias `x` with `--json`
     {
-        var relay_srv = try relay.TestServer.init(io);
-        defer relay_srv.deinit(io);
-
-        var relay_task = try io.concurrent(serveEncryptedPeerOnce, .{ &relay_srv, io, testing.allocator, FakePeerOpts{
+        const res = try runCliWithRelay(io, testing.allocator, &ipc_srv, 2, .{
             .target_id = "123456789",
             .expected_pass = "",
             .mode = .exec_echo,
             .exec_output = "ok-json",
             .exec_exit_code = 0,
-        } });
-        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, testing.allocator, .signed_in, relay_srv.port(), 2 });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "x", "linux-host", "--user", "10001", "--json", "--", "echo", "ok" });
+        }, &.{ "x", "linux-host", "--user", "10001", "--json", "--", "echo", "ok" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
-        try relay_task.await(io);
 
         try testing.expectEqual(Exit.ok, res.exit);
         const parsed = try std.json.parseFromSlice(cmd_exec.JsonResult, testing.allocator, res.stdout, .{});
@@ -908,21 +880,14 @@ test "E2E: exec executes remote commands via encrypted relay, formats JSON, and 
 
     // 3. Non-zero exit code propagation
     {
-        var relay_srv = try relay.TestServer.init(io);
-        defer relay_srv.deinit(io);
-
-        var relay_task = try io.concurrent(serveEncryptedPeerOnce, .{ &relay_srv, io, testing.allocator, FakePeerOpts{
+        const res = try runCliWithRelay(io, testing.allocator, &ipc_srv, 1, .{
             .target_id = "234567890",
             .expected_pass = "secret-pass",
             .mode = .exec_echo,
             .exec_output = "cmd-failed",
             .exec_exit_code = 42,
-        } });
-        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, testing.allocator, .signed_in, relay_srv.port(), 1 });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "exec", "234567890", "-p", "secret-pass", "--", "false" });
+        }, &.{ "exec", "234567890", "-p", "secret-pass", "--", "false" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
-        try relay_task.await(io);
 
         try testing.expectEqual(@as(u8, 42), @backingInt(res.exit));
         try testing.expectEqualStrings("cmd-failed\n", res.stdout);
@@ -930,19 +895,12 @@ test "E2E: exec executes remote commands via encrypted relay, formats JSON, and 
 
     // 4. Wrong password -> Exit.remote (6)
     {
-        var relay_srv = try relay.TestServer.init(io);
-        defer relay_srv.deinit(io);
-
-        var relay_task = try io.concurrent(serveEncryptedPeerOnce, .{ &relay_srv, io, testing.allocator, FakePeerOpts{
+        const res = try runCliWithRelay(io, testing.allocator, &ipc_srv, 1, .{
             .target_id = "234567890",
             .expected_pass = "secret-pass",
             .mode = .exec_echo,
-        } });
-        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, testing.allocator, .signed_in, relay_srv.port(), 1 });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "exec", "234567890", "-p", "wrong", "--", "id" });
+        }, &.{ "exec", "234567890", "-p", "wrong", "--", "id" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
-        try relay_task.await(io);
 
         try testing.expectEqual(Exit.remote, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "invalid password") != null);
@@ -980,10 +938,8 @@ test "E2E: file transfers binary chunks and keeps incomplete or existing destina
     const download = [_][:0]const u8{ "file", "download", "234567890", remote, path } ++ options;
     const download_partial = [_][:0]const u8{ "file", "download", "234567890", remote, partial } ++ options;
 
-    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
-    defer srv.deinit(io);
-    var addr_buf: [64]u8 = undefined;
-    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+    var ipc_srv = try LoopbackListener.init(io);
+    defer ipc_srv.deinit(io);
 
     for ([_]struct {
         args: []const [:0]const u8,
@@ -1041,22 +997,13 @@ test "E2E: file transfers binary chunks and keeps incomplete or existing destina
         },
     }) |scenario| {
         if (scenario.remove_local_before) try tmp.dir.deleteFile(io, "sample.bin");
-        var relay_srv = try relay.TestServer.init(io);
-        defer relay_srv.deinit(io);
-        var relay_task = try io.concurrent(serveEncryptedPeerOnce, .{ &relay_srv, io, gpa, FakePeerOpts{
+        const res = try runCliWithRelay(io, gpa, &ipc_srv, 1, .{
             .target_id = "234567890",
             .expected_pass = "secret-pass",
             .mode = .file_transfer,
             .file_steps = scenario.steps,
-        } });
-        defer relay_task.cancel(io) catch {};
-        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, gpa, .signed_in, relay_srv.port(), 1 });
-        defer server_task.cancel(io) catch {};
-
-        const res = try invokeCli(io, gpa, addr, scenario.args);
+        }, scenario.args);
         defer res.deinit(gpa);
-        try server_task.await(io);
-        try relay_task.await(io);
         try testing.expectEqual(scenario.exit, res.exit);
         try testing.expectEqualStrings(scenario.stdout, res.stdout);
         try testing.expect(std.mem.indexOf(u8, res.stderr, scenario.err_substring) != null);
@@ -1119,12 +1066,7 @@ fn servePortmapRelayOnce(ts: *relay.TestServer, io: Io, gpa: Allocator) !void {
                 const tgt = try transport.parseOpenPayload(mux.payload);
                 const addr = try net.IpAddress.parse(tgt.host, tgt.port);
                 target_sock = try addr.connect(io, .{ .mode = .stream });
-
-                const ok_mux = try transport.encodeMuxFrame(gpa, .open_ok, mux.stream_id, "");
-                defer gpa.free(ok_mux);
-                const ok_fm = try forward.encodeForwardMsg(gpa, 1, ok_mux, 0);
-                defer gpa.free(ok_fm);
-                try relay.TestServer.writeFrame(conn, io, .forward_msg, ok_fm);
+                try sendMuxForward(conn, io, gpa, .open_ok, mux.stream_id, "");
             },
             .data => {
                 if (target_sock) |s| {
@@ -1139,11 +1081,7 @@ fn servePortmapRelayOnce(ts: *relay.TestServer, io: Io, gpa: Allocator) !void {
                     var echo_iov: [1][]u8 = .{&echo_buf};
                     const n = r.interface.readVec(&echo_iov) catch 0;
                     if (n > 0) {
-                        const d_mux = try transport.encodeMuxFrame(gpa, .data, mux.stream_id, echo_buf[0..n]);
-                        defer gpa.free(d_mux);
-                        const d_fm = try forward.encodeForwardMsg(gpa, 1, d_mux, 0);
-                        defer gpa.free(d_fm);
-                        try relay.TestServer.writeFrame(conn, io, .forward_msg, d_fm);
+                        try sendMuxForward(conn, io, gpa, .data, mux.stream_id, echo_buf[0..n]);
                     }
                 }
             },
@@ -1152,11 +1090,7 @@ fn servePortmapRelayOnce(ts: *relay.TestServer, io: Io, gpa: Allocator) !void {
                     s.close(io);
                     target_sock = null;
                 }
-                const c_mux = try transport.encodeMuxFrame(gpa, .close, mux.stream_id, "");
-                defer gpa.free(c_mux);
-                const c_fm = try forward.encodeForwardMsg(gpa, 1, c_mux, 0);
-                defer gpa.free(c_fm);
-                try relay.TestServer.writeFrame(conn, io, .forward_msg, c_fm);
+                try sendMuxForward(conn, io, gpa, .close, mux.stream_id, "");
                 break;
             },
             else => {},
@@ -1166,18 +1100,13 @@ fn servePortmapRelayOnce(ts: *relay.TestServer, io: Io, gpa: Allocator) !void {
 
 test "E2E: portmap list, add, rm decode msg_id=224 envelopes and send user_id" {
     const io = testing.io;
-    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
-    defer srv.deinit(io);
-
-    var addr_buf: [64]u8 = undefined;
-    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+    var ipc_srv = try LoopbackListener.init(io);
+    defer ipc_srv.deinit(io);
 
     // 1. list -> decodes msg_id=224 { 1: 20041, 2: PortMappingRuleListRes }
     {
-        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "portmap", "list", "123456789", "--user", "10001", "--json" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .signed_in, &.{ "portmap", "list", "123456789", "--user", "10001", "--json" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
 
         try testing.expectEqual(Exit.ok, res.exit);
         const parsed = try std.json.parseFromSlice([]const proto_portmap.Rule, testing.allocator, res.stdout, .{});
@@ -1189,10 +1118,8 @@ test "E2E: portmap list, add, rm decode msg_id=224 envelopes and send user_id" {
 
     // 2. add -> sends user_id & prints created rule_id
     {
-        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "pm", "add", "123456789", "--user", "10001", "-L", "2222:127.0.0.1:22", "--name", "ssh" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .signed_in, &.{ "pm", "add", "123456789", "--user", "10001", "-L", "2222:127.0.0.1:22", "--name", "ssh" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
 
         try testing.expectEqual(Exit.ok, res.exit);
         try testing.expectEqualStrings("rule-new\n", res.stdout);
@@ -1200,10 +1127,8 @@ test "E2E: portmap list, add, rm decode msg_id=224 envelopes and send user_id" {
 
     // 3. rm -> sends user_id
     {
-        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .signed_in });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "pm", "rm", "123456789", "rule-new", "--user", "10001" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .signed_in, &.{ "pm", "rm", "123456789", "rule-new", "--user", "10001" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
 
         try testing.expectEqual(Exit.ok, res.exit);
     }
@@ -1211,18 +1136,13 @@ test "E2E: portmap list, add, rm decode msg_id=224 envelopes and send user_id" {
 
 test "E2E: portmap surfaces Center 30043 same-account error and missing rule_id cleanly" {
     const io = testing.io;
-    var srv = try (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
-    defer srv.deinit(io);
-
-    var addr_buf: [64]u8 = undefined;
-    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{srv.socket.address.getPort()});
+    var ipc_srv = try LoopbackListener.init(io);
+    defer ipc_srv.deinit(io);
 
     // 1. Center 30043 -> Exit.remote (6) with Chinese message
     {
-        var server_task = try io.concurrent(fakeServiceOnce, .{ &srv, io, testing.allocator, .portmap_same_account_err });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "portmap", "123456789", "-L", "2222:127.0.0.1:22" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .portmap_same_account_err, &.{ "portmap", "123456789", "-L", "2222:127.0.0.1:22" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
 
         try testing.expectEqual(Exit.remote, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "30043") != null);
@@ -1230,10 +1150,8 @@ test "E2E: portmap surfaces Center 30043 same-account error and missing rule_id 
 
     // 2. portmap up missing RULE_ID -> Exit.no_device (4)
     {
-        var server_task = try io.concurrent(fakeServiceWithRelay, .{ &srv, io, testing.allocator, .signed_in, 0, 1 });
-        const res = try invokeCli(io, testing.allocator, addr, &.{ "portmap", "up", "linux-host", "no-such-rule", "--user", "10001" });
+        const res = try runCliWithIpc(io, testing.allocator, &ipc_srv, .signed_in, &.{ "portmap", "up", "linux-host", "no-such-rule", "--user", "10001" });
         defer res.deinit(testing.allocator);
-        try server_task.await(io);
 
         try testing.expectEqual(Exit.no_device, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "portmap rule not found") != null);

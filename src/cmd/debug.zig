@@ -56,7 +56,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             const spec_str = args[i];
             const colon = std.mem.indexOfScalar(u8, spec_str, ':') orelse return app.fail(.usage, "expected FIELD:HEX, got: {s}", .{spec_str});
             const field = std.fmt.parseInt(u32, spec_str[0..colon], 10) catch return app.fail(.usage, "invalid field number in --send: {s}", .{spec_str});
-            if (field == 0) return app.fail(.usage, "protobuf field number must be >= 1", .{});
+            if (field == 0 or field > 0x1fff_ffff) return app.fail(.usage, "protobuf field number must be 1..536870911", .{});
             try sends.append(app.arena, .{ .field = field, .hex_payload = spec_str[colon + 1 ..] });
         } else {
             return app.fail(.usage, "unknown option for ipc-probe: {s}", .{a});

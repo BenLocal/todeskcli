@@ -28,9 +28,28 @@ const usage_text =
 const Direction = enum { upload, download };
 
 // Keep each upload command within the cmd.exe line limit, including the path and wrapper.
-const chunk_size = 3072;
-const encoded_chunk_size = std.base64.standard.Encoder.calcSize(chunk_size);
-const max_remote_path_bytes = 2048;
+pub const chunk_size = 3072;
+pub const encoded_chunk_size = std.base64.standard.Encoder.calcSize(chunk_size);
+pub const max_remote_path_bytes = 2048;
+
+pub const upload_chunk_body =
+    "$tmp=[IO.Path]::Combine([IO.Path]::GetDirectoryName($p),'.todeskcli-{s}.part'); " ++
+    "$data=[Convert]::FromBase64String('{s}'); $f=[IO.File]::Open($tmp,'Open','Write','None'); " ++
+    "try {{ if ($f.Length -ne {d}) {{ throw 'Size mismatch' }}; $f.Position=$f.Length; " ++
+    "$f.Write($data,0,$data.Length) }} finally {{ $f.Dispose() }}; reply 'OK'";
+
+pub fn formatCommand(
+    buf: []u8,
+    nonce: [24]u8,
+    encoded_path: []const u8,
+    comptime body: []const u8,
+    args: anytype,
+) ![]const u8 {
+    return std.fmt.bufPrint(buf, "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop'; " ++
+        "$tag='__TDF_'+'{s}:'; function reply($s) {{ [Console]::WriteLine(); [Console]::WriteLine($tag+$s) }}; " ++
+        "try {{ $p=[IO.Path]::GetFullPath([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{s}'))); " ++
+        body ++ " }} catch {{ reply 'ERROR' }}\"\r\n", .{ nonce, encoded_path } ++ args);
+}
 
 pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     if (args.len != 0 and isFlag(args[0], "--help", "-h")) {
@@ -58,24 +77,13 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
         } else if (isFlag(arg, "--help", "-h")) {
             try app.out.writeAll(usage_text);
             return .ok;
-        } else if (eql(arg, "--password-stdin")) {
-            target.pass_stdin = true;
-        } else if (isFlag(arg, "--password", "-p") or isFlag(arg, "--timeout", "-t") or
-            eql(arg, "--user") or eql(arg, "--team"))
-        {
+        } else if (cmd_session.parseTargetFlag(app, &target, args, &i) catch return .usage) {
+            // handled by parseTargetFlag
+        } else if (isFlag(arg, "--timeout", "-t")) {
             i += 1;
             if (i == args.len) return app.fail(.usage, "missing argument after {s}", .{arg});
-            if (isFlag(arg, "--password", "-p")) {
-                target.cli_pass = args[i];
-            } else if (isFlag(arg, "--timeout", "-t")) {
-                timeout_s = std.fmt.parseInt(u32, args[i], 10) catch 0;
-                if (timeout_s == 0) return app.fail(.usage, "--timeout must be a positive number of seconds", .{});
-            } else if (eql(arg, "--user")) {
-                target.cli_user = args[i];
-            } else {
-                target.team_id = std.fmt.parseInt(i32, args[i], 10) catch
-                    return app.fail(.usage, "--team requires a numeric team ID", .{});
-            }
+            timeout_s = std.fmt.parseInt(u32, args[i], 10) catch 0;
+            if (timeout_s == 0) return app.fail(.usage, "--timeout must be a positive number of seconds", .{});
         } else {
             return app.fail(.usage, "unknown option for file: {s}", .{arg});
         }
@@ -167,10 +175,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
 }
 
 fn keepAlive(session: *cmd_session.Session) void {
-    while (true) {
-        session.io.sleep(Io.Duration.fromSeconds(15), .awake) catch return;
-        session.sendHeartbeat() catch return;
-    }
+    app_mod.runHeartbeat(session.io, session, 15, null);
 }
 
 const Transfer = struct {
@@ -191,10 +196,7 @@ const Transfer = struct {
     // response tag in the script so an echoed command cannot look like a reply.
     fn send(self: *Transfer, comptime body: []const u8, args: anytype) !void {
         var buf: [8193]u8 = undefined;
-        const cmd = try std.fmt.bufPrint(&buf, "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop'; " ++
-            "$tag='__TDF_'+'{s}:'; function reply($s) {{ [Console]::WriteLine(); [Console]::WriteLine($tag+$s) }}; " ++
-            "try {{ $p=[IO.Path]::GetFullPath([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{s}'))); " ++
-            body ++ " }} catch {{ reply 'ERROR' }}\"\r\n", .{ self.nonce, self.encoded_path } ++ args);
+        const cmd = try formatCommand(&buf, self.nonce, self.encoded_path, body, args);
         try self.session.sendCmdText(cmd, false);
     }
 

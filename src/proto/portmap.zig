@@ -34,7 +34,6 @@ pub const Proto = enum {
 
 pub const MutateAction = enum(u64) {
     create = 1,
-    update = 2,
     delete = 3,
 };
 
@@ -56,27 +55,10 @@ pub const Rule = struct {
     target_port: u16 = 0,
 };
 
-pub const IceServer = struct {
-    url: []const u8 = "",
-    username: []const u8 = "",
-    password: []const u8 = "",
-};
-
-pub const LicodeConfig = struct {
-    ec_address: []const u8 = "",
-    fingerprint: []const u8 = "",
-    room: []const u8 = "",
-    flags: u64 = 0,
-    ice_servers: []const IceServer = &.{},
-};
-
 pub const ConnectResult = struct {
     server: []const u8 = "",
     port: u64 = 0,
     cer: []const u8 = "",
-    touid: []const u8 = "",
-    connectid: []const u8 = "",
-    licode_config: ?LicodeConfig = null,
 };
 
 pub const SpecError = error{
@@ -109,10 +91,12 @@ pub fn parseForwardSpec(spec: []const u8) SpecError!ForwardSpec {
         const open_bracket = std.mem.lastIndexOfScalar(u8, before_rport, '[') orelse return error.InvalidForwardSpec;
         if (open_bracket == 0 or before_rport[open_bracket - 1] != ':') return error.InvalidForwardSpec;
         target_host = before_rport[open_bracket + 1 .. before_rport.len - 1];
+        if (std.mem.indexOfAny(u8, target_host, "[]") != null) return error.InvalidForwardSpec;
         before_host = before_rport[0 .. open_bracket - 1];
     } else {
         const host_colon = std.mem.lastIndexOfScalar(u8, before_rport, ':') orelse return error.InvalidForwardSpec;
         target_host = before_rport[host_colon + 1 ..];
+        if (std.mem.indexOfAny(u8, target_host, "[]") != null) return error.InvalidForwardSpec;
         before_host = before_rport[0..host_colon];
     }
     if (target_host.len == 0) return error.InvalidForwardSpec;
@@ -125,11 +109,13 @@ pub fn parseForwardSpec(spec: []const u8) SpecError!ForwardSpec {
         if (raw_bind.len == 0) return error.InvalidForwardSpec;
         if (raw_bind[0] == '[' and raw_bind[raw_bind.len - 1] == ']') {
             bind = raw_bind[1 .. raw_bind.len - 1];
-            if (bind.len == 0) return error.InvalidForwardSpec;
+            if (bind.len == 0 or std.mem.indexOfAny(u8, bind, "[]") != null) return error.InvalidForwardSpec;
         } else {
-            if (std.mem.indexOfAny(u8, raw_bind, "[]") != null) return error.InvalidForwardSpec;
+            if (std.mem.indexOfAny(u8, raw_bind, "[]:") != null) return error.InvalidForwardSpec;
             bind = raw_bind;
         }
+    } else if (std.mem.indexOfAny(u8, lport_str, "[]") != null) {
+        return error.InvalidForwardSpec;
     }
 
     const lport = std.fmt.parseInt(u16, lport_str, 10) catch return error.InvalidForwardSpec;
@@ -208,7 +194,6 @@ pub fn encodeConnectReq(gpa: Allocator, dest_id: []const u8) Allocator.Error![]u
 }
 
 fn parseRule(arena: Allocator, bytes: []const u8) !?Rule {
-    if (!wire.valid(bytes)) return error.InvalidWire;
     var rule_id: []const u8 = "";
     var device_id: []const u8 = "";
     var name: []const u8 = "";
@@ -261,101 +246,129 @@ pub const Envelope = struct {
     inner: []const u8,
 };
 
-/// Unwraps `msg_id=224` outer `{ 1: sub_op, 2: inner }` envelope when `field 2` is valid protobuf,
-/// falling back to direct `payload` for bare inner vectors.
+fn isPortmapSubOp(op: u64) bool {
+    return op == 20 or (op >= 20000 and op <= 20999);
+}
+
+/// Unwraps `msg_id=224` outer `{ 1: sub_op, 2: inner }` envelope when `sub_op` is a known
+/// portmap operation, there are no extra fields (>= 3), and `field 2` is empty or valid protobuf.
+/// Falls back to direct `payload` for bare inner payloads and bare error messages.
 pub fn unwrapEnvelope(payload: []const u8) Envelope {
-    if (!wire.valid(payload)) return .{ .inner = payload };
-    if (wire.uint(payload, 1)) |sub_op| {
-        if (wire.blob(payload, 2)) |inner| {
-            if (wire.valid(inner)) return .{ .sub_op = sub_op, .inner = inner };
+    var sub_op: ?u64 = null;
+    var inner: ?[]const u8 = null;
+    var has_other = false;
+
+    var it: wire.Iterator = .init(payload);
+    while (it.next() catch return .{ .inner = payload }) |f| {
+        switch (f.number) {
+            1 => if (f.value == .varint) {
+                sub_op = f.value.varint;
+            } else {
+                has_other = true;
+            },
+            2 => if (f.value == .bytes) {
+                inner = f.value.bytes;
+            } else {
+                has_other = true;
+            },
+            else => has_other = true,
+        }
+    }
+    if (!has_other) {
+        if (sub_op) |op| {
+            if (isPortmapSubOp(op)) {
+                if (inner) |b| {
+                    if (b.len == 0 or wire.valid(b)) return .{ .sub_op = op, .inner = b };
+                }
+            }
         }
     }
     return .{ .inner = payload };
 }
 
-/// Extracts an inner Center error `{ 1: code, 2: message }` from a `msg_id=224` reply or its raw payload.
-pub fn parseInnerError(payload: []const u8) ?local.ErrorResp {
-    const env = unwrapEnvelope(payload);
-    if (env.inner.len == 0 or !wire.valid(env.inner)) return null;
-    const code = wire.uint(env.inner, 1) orelse return null;
+fn scanInnerError(inner: []const u8) ?local.ErrorResp {
+    if (inner.len == 0) return null;
+    var code: u64 = 0;
+    var raw_msg: []const u8 = "";
+    var it: wire.Iterator = .init(inner);
+    while (it.next() catch return null) |f| {
+        switch (f.number) {
+            1 => if (f.value == .varint) {
+                code = f.value.varint;
+            },
+            2 => if (f.value == .bytes) {
+                raw_msg = f.value.bytes;
+            },
+            else => {},
+        }
+    }
     if (code == 0) return null;
-    const raw_msg = wire.blob(env.inner, 2) orelse "";
     const msg = if (raw_msg.len != 0 and std.unicode.utf8ValidateSlice(raw_msg)) raw_msg else "";
     return .{ .code = code, .message = msg };
+}
+
+/// Extracts an inner Center error `{ 1: code, 2: message }` from a `msg_id=224` reply or its raw payload.
+pub fn parseInnerError(payload: []const u8) ?local.ErrorResp {
+    return scanInnerError(unwrapEnvelope(payload).inner);
 }
 
 /// Decodes `center.PortMappingRuleListRes` payload from `LocalCenterMessageNotify.payload`.
 pub fn parseRuleListRes(arena: Allocator, payload: []const u8) ![]const Rule {
     const env = unwrapEnvelope(payload);
-    if (!wire.valid(env.inner)) return error.InvalidWire;
-    if (wire.uint(env.inner, 1)) |code| {
-        if (code != 0) return error.RemoteError;
-    }
-
     var list: std.ArrayList(Rule) = .empty;
+    var code: u64 = 0;
     var it: wire.Iterator = .init(env.inner);
     while (it.next() catch return error.InvalidWire) |f| {
-        if (f.number == 5 and f.value == .bytes and wire.valid(f.value.bytes)) {
-            if (try parseRule(arena, f.value.bytes)) |r| {
-                try list.append(arena, r);
-            }
+        switch (f.number) {
+            1 => if (f.value == .varint) {
+                code = f.value.varint;
+            },
+            5 => if (f.value == .bytes) {
+                if (try parseRule(arena, f.value.bytes)) |r| {
+                    try list.append(arena, r);
+                }
+            },
+            else => {},
         }
     }
+    if (code != 0) return error.RemoteError;
     return list.items;
 }
 
 /// Decodes `PortMappingMutateRule` Center reply and returns created/updated `rule_id` if present.
 pub fn parseMutateRuleRes(arena: Allocator, payload: []const u8) ![]const u8 {
     const env = unwrapEnvelope(payload);
-    if (!wire.valid(env.inner)) return error.InvalidWire;
-    if (wire.uint(env.inner, 1)) |code| {
-        if (code != 0) return error.RemoteError;
-    }
+    var code: u64 = 0;
+    var first_rid: ?[]const u8 = null;
 
     var it: wire.Iterator = .init(env.inner);
     while (it.next() catch return error.InvalidWire) |f| {
-        if (f.value != .bytes) continue;
-        if ((f.number == 3 or f.number == 4 or f.number == 5) and wire.valid(f.value.bytes)) {
+        if (f.number == 1 and f.value == .varint) {
+            code = f.value.varint;
+            continue;
+        }
+        if (f.value != .bytes or first_rid != null) continue;
+        if (f.number == 3 or f.number == 4 or f.number == 5) {
             if (wire.blob(f.value.bytes, 1)) |rid| {
-                if (rid.len != 0 and std.unicode.utf8ValidateSlice(rid)) return arena.dupe(u8, rid);
+                if (rid.len != 0 and std.unicode.utf8ValidateSlice(rid)) {
+                    first_rid = rid;
+                    continue;
+                }
             }
         }
         if ((f.number == 1 or f.number == 3) and f.value.bytes.len != 0 and std.unicode.utf8ValidateSlice(f.value.bytes)) {
-            return arena.dupe(u8, f.value.bytes);
+            first_rid = f.value.bytes;
         }
     }
+    if (code != 0) return error.RemoteError;
+    if (first_rid) |rid| return arena.dupe(u8, rid);
     return "";
-}
-
-fn parseLicodeConfig(arena: Allocator, bytes: []const u8) !LicodeConfig {
-    if (!wire.valid(bytes)) return error.InvalidWire;
-    var cfg: LicodeConfig = .{};
-    var it: wire.Iterator = .init(bytes);
-    while (it.next() catch return error.InvalidWire) |f| {
-        switch (f.number) {
-            1 => if (f.value == .bytes) {
-                cfg.ec_address = try arena.dupe(u8, f.value.bytes);
-            },
-            2 => if (f.value == .bytes) {
-                cfg.fingerprint = try arena.dupe(u8, f.value.bytes);
-            },
-            3 => if (f.value == .bytes) {
-                cfg.room = try arena.dupe(u8, f.value.bytes);
-            },
-            4 => if (f.value == .varint) {
-                cfg.flags = f.value.varint;
-            },
-            else => {},
-        }
-    }
-    return cfg;
 }
 
 /// Decodes `center.PortMappingConnectResult` payload.
 pub fn parseConnectResult(arena: Allocator, payload: []const u8) !ConnectResult {
     const env = unwrapEnvelope(payload);
-    if (!wire.valid(env.inner)) return error.InvalidWire;
-    if (parseInnerError(payload) != null) return error.RemoteError;
+    if (scanInnerError(env.inner) != null) return error.RemoteError;
     var out: ConnectResult = .{};
     var it: wire.Iterator = .init(env.inner);
     while (it.next() catch return error.InvalidWire) |f| {
@@ -368,15 +381,6 @@ pub fn parseConnectResult(arena: Allocator, payload: []const u8) !ConnectResult 
             },
             3 => if (f.value == .bytes) {
                 out.cer = try arena.dupe(u8, f.value.bytes);
-            },
-            5 => if (f.value == .bytes) {
-                out.touid = try arena.dupe(u8, f.value.bytes);
-            },
-            7 => if (f.value == .bytes) {
-                out.connectid = try arena.dupe(u8, f.value.bytes);
-            },
-            8 => if (f.value == .bytes) {
-                out.licode_config = try parseLicodeConfig(arena, f.value.bytes);
             },
             else => {},
         }
@@ -476,34 +480,17 @@ test "parseRuleListRes and parseConnectResult decode verified binary fields" {
     try testing.expectEqual(@as(u16, 2222), rules[0].local_port);
     try testing.expectEqual(@as(u16, 22), rules[0].target_port);
 
-    // 2. PortMappingConnectResult + LicodeConfig
-    var licode: wire.Builder = .init(testing.allocator);
-    defer licode.deinit();
-    try licode.bytes(1, "ec.todesk.com:443");
-    try licode.bytes(2, "fp-abc");
-    try licode.bytes(3, "room-1");
-    try licode.int(4, 1);
-
+    // 2. PortMappingConnectResult
     var conn_res: wire.Builder = .init(testing.allocator);
     defer conn_res.deinit();
     try conn_res.bytes(1, "61.241.139.21");
     try conn_res.int(2, 443);
     try conn_res.bytes(3, "cer-blob");
-    try conn_res.bytes(5, "touid-9");
-    try conn_res.bytes(7, "conn-123");
-    try conn_res.bytes(8, licode.buf.items);
 
     const parsed = try parseConnectResult(arena, conn_res.buf.items);
     try testing.expectEqualStrings("61.241.139.21", parsed.server);
     try testing.expectEqual(@as(u64, 443), parsed.port);
     try testing.expectEqualStrings("cer-blob", parsed.cer);
-    try testing.expectEqualStrings("touid-9", parsed.touid);
-    try testing.expectEqualStrings("conn-123", parsed.connectid);
-    const lc = parsed.licode_config orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("ec.todesk.com:443", lc.ec_address);
-    try testing.expectEqualStrings("fp-abc", lc.fingerprint);
-    try testing.expectEqualStrings("room-1", lc.room);
-    try testing.expectEqual(@as(u64, 1), lc.flags);
 
     // 3. Live msg_id=224 sub_op envelopes: 20041 rule list + 20 same-account error + 20 connect ticket
     var live_list_inner: wire.Builder = .init(testing.allocator);

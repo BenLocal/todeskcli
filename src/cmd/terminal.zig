@@ -37,12 +37,47 @@ pub fn processClassicLine(raw_line: []const u8, esc: ?u8) ClassicLineAction {
     return .{ .send = line };
 }
 
-fn printClassicHelp(err_w: *Io.Writer, esc: u8) void {
-    err_w.print("\nSupported escapes:\n  {c}.  terminate connection\n  {c}{c} send {c} literally\n  {c}?  this help\n", .{
-        esc, esc, esc, esc, esc,
+fn printEscapeHelp(err_w: *Io.Writer, esc: u8, nl: []const u8) void {
+    err_w.print("{s}Supported escapes:{s}  {c}.  terminate connection{s}  {c}{c} send {c} literally{s}  {c}?  this help{s}", .{
+        nl, nl, esc, nl, esc, esc, esc, nl, esc, nl,
     }) catch {};
     err_w.flush() catch {};
 }
+
+/// O(n) cursor-based line accumulator avoiding O(n^2) per-newline buffer shifts.
+pub const LineSplitter = struct {
+    buf: std.ArrayList(u8) = .empty,
+    read_pos: usize = 0,
+
+    pub fn deinit(l: *LineSplitter, gpa: Allocator) void {
+        l.buf.deinit(gpa);
+    }
+
+    pub fn append(l: *LineSplitter, gpa: Allocator, bytes: []const u8) Allocator.Error!void {
+        try l.buf.appendSlice(gpa, bytes);
+    }
+
+    pub fn nextLine(l: *LineSplitter) ?[]const u8 {
+        const nl = std.mem.indexOfScalarPos(u8, l.buf.items, l.read_pos, '\n') orelse return null;
+        const line = l.buf.items[l.read_pos .. nl + 1];
+        l.read_pos = nl + 1;
+        return line;
+    }
+
+    pub fn compact(l: *LineSplitter) void {
+        if (l.read_pos == 0) return;
+        const rem = l.buf.items.len - l.read_pos;
+        if (rem > 0) {
+            std.mem.copyForwards(u8, l.buf.items[0..rem], l.buf.items[l.read_pos..]);
+        }
+        l.buf.items.len = rem;
+        l.read_pos = 0;
+    }
+
+    pub fn remaining(l: *const LineSplitter) []const u8 {
+        return l.buf.items[l.read_pos..];
+    }
+};
 
 fn promptDevicePassword(app: *App) !?[]const u8 {
     const password = try tty.readPassword(app.arena, app.io, app.err, "Device password (Enter to cancel): ");
@@ -75,6 +110,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
         return .ok;
     }
 
+    var target: cmd_session.ResolveOpts = .{ .raw_query = "" };
     var device_query_raw: ?[]const u8 = null;
     var session_id: ?[]const u8 = null;
     var list_mode = false;
@@ -82,10 +118,6 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     var json_out = false;
     var escape: ?u8 = '~';
     var shell: proto_term.PtyShellType = .auto;
-    var cli_user: ?[]const u8 = null;
-    var team_id: i32 = 0;
-    var cli_pass: ?[]const u8 = null;
-    var pass_stdin = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -97,12 +129,8 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             list_mode = true;
         } else if (isFlag(a, "--json", "-j")) {
             json_out = true;
-        } else if (eql(a, "--password-stdin")) {
-            pass_stdin = true;
-        } else if (isFlag(a, "--password", "-p")) {
-            i += 1;
-            if (i >= args.len) return app.fail(.usage, "missing argument after {s}", .{a});
-            cli_pass = args[i];
+        } else if (cmd_session.parseTargetFlag(app, &target, args, &i) catch return .usage) {
+            // handled by parseTargetFlag
         } else if (isFlag(a, "--kill", "-k")) {
             i += 1;
             if (i >= args.len) return app.fail(.usage, "missing argument after {s}", .{a});
@@ -125,16 +153,6 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             shell = proto_term.PtyShellType.parse(args[i]) orelse {
                 return app.fail(.usage, "invalid shell type (expected auto|cmd|powershell|wsl|git_bash): {s}", .{args[i]});
             };
-        } else if (eql(a, "--user")) {
-            i += 1;
-            if (i >= args.len) return app.fail(.usage, "missing argument after --user", .{});
-            cli_user = args[i];
-        } else if (eql(a, "--team")) {
-            i += 1;
-            if (i >= args.len) return app.fail(.usage, "missing argument after --team", .{});
-            team_id = std.fmt.parseInt(i32, args[i], 10) catch {
-                return app.fail(.usage, "invalid numeric team id: {s}", .{args[i]});
-            };
         } else if (a.len > 0 and a[0] == '-') {
             return app.fail(.usage, "unknown option for terminal: {s}", .{a});
         } else if (device_query_raw == null) {
@@ -147,7 +165,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
         }
     }
 
-    const raw_query = device_query_raw orelse {
+    target.raw_query = device_query_raw orelse {
         return app.fail(.usage, "terminal requires a DEVICE\n{s}", .{usage_text});
     };
     const mode_count = @as(u8, @intFromBool(list_mode)) +
@@ -159,24 +177,18 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     if (json_out and !list_mode) {
         return app.fail(.usage, "--json is only supported with --list", .{});
     }
-    if (cli_pass != null and pass_stdin) {
+    if (target.cli_pass != null and target.pass_stdin) {
         return app.fail(.usage, "use only one of --password or --password-stdin", .{});
     }
 
-    const resolved_target = switch (try cmd_session.resolveTarget(app, .{
-        .raw_query = raw_query,
-        .cli_user = cli_user,
-        .team_id = team_id,
-        .cli_pass = cli_pass,
-        .pass_stdin = pass_stdin,
-    })) {
+    const resolved_target = switch (try cmd_session.resolveTarget(app, target)) {
         .ok => |t| t,
         .exit => |code| return code,
     };
 
     const stdin = Io.File.stdin();
     const is_tty = stdin.isTty(app.io) catch false;
-    const retry_password = if (is_tty and cli_pass == null and !pass_stdin) &promptDevicePassword else null;
+    const retry_password = if (is_tty and target.cli_pass == null and !target.pass_stdin) &promptDevicePassword else null;
     var session = switch (try cmd_session.Session.open(app, resolved_target, retry_password)) {
         .ok => |s| s,
         .exit => |code| return code,
@@ -243,11 +255,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             s: *cmd_session.Session,
             stop: *std.atomic.Value(bool),
         ) void {
-            while (!stop.load(.acquire)) {
-                s.io.sleep(Io.Duration.fromSeconds(15), .awake) catch break;
-                if (stop.load(.acquire)) break;
-                s.sendHeartbeat() catch break;
-            }
+            app_mod.runHeartbeat(s.io, s, 15, stop);
         }
 
         fn stdinLoop(
@@ -264,34 +272,33 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             var filtered: std.ArrayList(u8) = .empty;
             defer filtered.deinit(s.gpa);
 
-            var rbuf: [1024]u8 = undefined;
+            var rbuf: [4096]u8 = undefined;
             var r = Io.File.stdin().readerStreaming(s.io, &rbuf);
-            var chunk: [256]u8 = undefined;
+            var chunk: [4096]u8 = undefined;
             while (!stop.load(.acquire)) {
                 var iov: [1][]u8 = .{&chunk};
                 const n = r.interface.readVec(&iov) catch break;
                 if (n == 0) continue;
-                filtered.clearRetainingCapacity();
-                const ev = filter.feed(chunk[0..n], &filtered, s.gpa) catch break;
-                if (filtered.items.len != 0) {
-                    s.sendCmdText(filtered.items, false) catch break;
-                }
-                switch (ev) {
-                    .detach => {
-                        det.store(true, .release);
-                        stop.store(true, .release);
-                        return;
-                    },
-                    .help => {
-                        if (esc) |c| {
+                var off: usize = 0;
+                while (off < n) {
+                    filtered.clearRetainingCapacity();
+                    const step = filter.feed(chunk[off..n], &filtered, s.gpa) catch return;
+                    off += step.consumed;
+                    if (filtered.items.len != 0) {
+                        s.sendCmdText(filtered.items, false) catch return;
+                    }
+                    switch (step.event) {
+                        .detach => {
+                            det.store(true, .release);
+                            stop.store(true, .release);
+                            return;
+                        },
+                        .help => if (esc) |c| {
                             const nl: []const u8 = if (in_is_tty) "\r\n" else "\n";
-                            err_w.print("{s}Supported escapes:{s}  {c}.  terminate connection{s}  {c}{c} send {c} literally{s}  {c}?  this help{s}", .{
-                                nl, nl, c, nl, c, c, c, nl, c, nl,
-                            }) catch {};
-                            err_w.flush() catch {};
-                        }
-                    },
-                    .none => {},
+                            printEscapeHelp(err_w, c, nl);
+                        },
+                        .none => {},
+                    }
                 }
             }
             if (!in_is_tty) {
@@ -317,7 +324,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
                     return .detach;
                 },
                 .help => {
-                    if (esc) |c| printClassicHelp(err_w, c);
+                    if (esc) |c| printEscapeHelp(err_w, c, "\n");
                     return .cont;
                 },
                 .send => |text| {
@@ -340,33 +347,27 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
             done: *Io.Event,
         ) void {
             defer done.set(s.io);
-            var pending: std.ArrayList(u8) = .empty;
-            defer pending.deinit(s.gpa);
+            var splitter: LineSplitter = .{};
+            defer splitter.deinit(s.gpa);
             var send_buf: std.ArrayList(u8) = .empty;
             defer send_buf.deinit(s.gpa);
 
-            var rbuf: [1024]u8 = undefined;
+            var rbuf: [4096]u8 = undefined;
             var r = Io.File.stdin().readerStreaming(s.io, &rbuf);
-            var chunk: [256]u8 = undefined;
+            var chunk: [4096]u8 = undefined;
             while (!stop.load(.acquire)) {
                 var iov: [1][]u8 = .{&chunk};
                 const n = r.interface.readVec(&iov) catch break;
                 if (n == 0) continue;
-                pending.appendSlice(s.gpa, chunk[0..n]) catch break;
-
-                while (std.mem.indexOfScalar(u8, pending.items, '\n')) |nl_idx| {
-                    const raw_line = pending.items[0 .. nl_idx + 1];
-                    const action = sendClassicLine(s, err_w, esc, det, stop, raw_line, &send_buf);
-                    const rest_len = pending.items.len - (nl_idx + 1);
-                    if (rest_len > 0) {
-                        std.mem.copyForwards(u8, pending.items[0..rest_len], pending.items[nl_idx + 1 ..]);
-                    }
-                    pending.items.len = rest_len;
-                    if (action == .detach) return;
+                splitter.append(s.gpa, chunk[0..n]) catch break;
+                while (splitter.nextLine()) |raw_line| {
+                    if (sendClassicLine(s, err_w, esc, det, stop, raw_line, &send_buf) == .detach) return;
                 }
+                splitter.compact();
             }
-            if (!stop.load(.acquire) and pending.items.len != 0) {
-                if (sendClassicLine(s, err_w, esc, det, stop, pending.items, &send_buf) == .detach) return;
+            const rem = splitter.remaining();
+            if (!stop.load(.acquire) and rem.len != 0) {
+                if (sendClassicLine(s, err_w, esc, det, stop, rem, &send_buf) == .detach) return;
             }
             stop.store(true, .release);
         }

@@ -21,26 +21,33 @@ pub const Error = Allocator.Error || error{
     AuthenticationFailed,
 };
 
-/// OpenSSL/Shadowsocks EVP_BytesToKey with MD5 (key length 32, no salt).
-pub fn evpBytesToKey(password: []const u8) [key_len]u8 {
+/// OpenSSL/Shadowsocks EVP_BytesToKey with MD5 (key length 32, no salt) over `a ++ b`.
+pub fn evpBytesToKeyParts(a: []const u8, b: []const u8) [key_len]u8 {
     var out: [key_len]u8 = undefined;
 
     var d1: [Md5.digest_length]u8 = undefined;
     var h1 = Md5.init(.{});
-    h1.update(password);
+    h1.update(a);
+    h1.update(b);
     h1.final(&d1);
     @memcpy(out[0..16], &d1);
 
     var d2: [Md5.digest_length]u8 = undefined;
     var h2 = Md5.init(.{});
     h2.update(&d1);
-    h2.update(password);
+    h2.update(a);
+    h2.update(b);
     h2.final(&d2);
     @memcpy(out[16..32], &d2);
 
     std.crypto.secureZero(u8, &d1);
     std.crypto.secureZero(u8, &d2);
     return out;
+}
+
+/// OpenSSL/Shadowsocks EVP_BytesToKey with MD5 (key length 32, no salt).
+pub fn evpBytesToKey(password: []const u8) [key_len]u8 {
+    return evpBytesToKeyParts(password, &.{});
 }
 
 /// Derives a per-packet 32-byte XChaCha20-Poly1305 subkey via HKDF-SHA1(ikm=master_key, salt, info="ss-subkey").
@@ -52,23 +59,36 @@ pub fn deriveSubkey(master_key: [key_len]u8, salt: [salt_len]u8) [key_len]u8 {
     return subkey;
 }
 
-/// Computes the initial auth master key from `password ++ host_device_id`.
-pub fn masterKeyForAuth(gpa: Allocator, password: []const u8, host_device_id: []const u8) Allocator.Error![key_len]u8 {
-    const buf = try gpa.alloc(u8, password.len + host_device_id.len);
-    defer {
-        std.crypto.secureZero(u8, buf);
-        gpa.free(buf);
-    }
-    @memcpy(buf[0..password.len], password);
-    @memcpy(buf[password.len..], host_device_id);
-    return evpBytesToKey(buf);
+/// Computes the initial auth master key from `password ++ host_device_id` with zero heap allocations.
+pub fn masterKeyForAuth(password: []const u8, host_device_id: []const u8) [key_len]u8 {
+    return evpBytesToKeyParts(password, host_device_id);
+}
+
+/// Encrypts `plaintext` into preallocated `out` (`out.len == salt_len + plaintext.len + tag_len`).
+pub fn encryptPacketInto(out: []u8, random: std.Random, master_key: [key_len]u8, plaintext: []const u8) void {
+    std.debug.assert(out.len == salt_len + plaintext.len + tag_len);
+    var salt: [salt_len]u8 = undefined;
+    random.bytes(&salt);
+    @memcpy(out[0..salt_len], &salt);
+
+    var subkey = deriveSubkey(master_key, salt);
+    defer std.crypto.secureZero(u8, &subkey);
+
+    const nonce: [nonce_len]u8 = @splat(0);
+    const ct = out[salt_len .. salt_len + plaintext.len];
+    const tag: *[tag_len]u8 = out[salt_len + plaintext.len ..][0..tag_len];
+    XChaCha20Poly1305.encrypt(ct, tag, plaintext, &.{}, nonce, subkey);
+}
+
+pub fn encryptPacketWithRandom(gpa: Allocator, random: std.Random, master_key: [key_len]u8, plaintext: []const u8) Allocator.Error![]u8 {
+    const out = try gpa.alloc(u8, salt_len + plaintext.len + tag_len);
+    encryptPacketInto(out, random, master_key, plaintext);
+    return out;
 }
 
 /// Encrypts `plaintext` as `salt(32) || ct || tag(16)` with zero 24-byte nonce.
 pub fn encryptPacket(gpa: Allocator, io: Io, master_key: [key_len]u8, plaintext: []const u8) Allocator.Error![]u8 {
     const out = try gpa.alloc(u8, salt_len + plaintext.len + tag_len);
-    errdefer gpa.free(out);
-
     var salt: [salt_len]u8 = undefined;
     io.random(&salt);
     @memcpy(out[0..salt_len], &salt);
@@ -81,6 +101,26 @@ pub fn encryptPacket(gpa: Allocator, io: Io, master_key: [key_len]u8, plaintext:
     const tag: *[tag_len]u8 = out[salt_len + plaintext.len ..][0..tag_len];
     XChaCha20Poly1305.encrypt(ct, tag, plaintext, &.{}, nonce, subkey);
     return out;
+}
+
+/// Decrypts a SIP004 per-packet `salt(32) || ct || tag(16)` payload into `out_buf` (reused `ArrayList`),
+/// returning the decrypted slice inside `out_buf`.
+pub fn decryptPacketInto(out_buf: *std.ArrayList(u8), gpa: Allocator, master_key: [key_len]u8, ciphertext: []const u8) Error![]const u8 {
+    if (ciphertext.len < salt_len + tag_len) return error.InvalidCiphertext;
+    const ct_len = ciphertext.len - salt_len - tag_len;
+    const salt: [salt_len]u8 = ciphertext[0..salt_len].*;
+    const ct = ciphertext[salt_len .. salt_len + ct_len];
+    const tag: [tag_len]u8 = ciphertext[salt_len + ct_len ..][0..tag_len].*;
+
+    var subkey = deriveSubkey(master_key, salt);
+    defer std.crypto.secureZero(u8, &subkey);
+
+    try out_buf.resize(gpa, ct_len);
+    const nonce: [nonce_len]u8 = @splat(0);
+    XChaCha20Poly1305.decrypt(out_buf.items, ct, tag, &.{}, nonce, subkey) catch {
+        return error.AuthenticationFailed;
+    };
+    return out_buf.items;
 }
 
 /// Decrypts a SIP004 per-packet `salt(32) || ct || tag(16)` payload.
@@ -124,7 +164,7 @@ test "evpBytesToKey matches OpenSSL MD5 key derivation" {
 
 test "encryptPacket and decryptPacket round-trip empty, short, and 32 KiB payloads" {
     const io = testing.io;
-    const key = try masterKeyForAuth(testing.allocator, "secret-pw", "123456789");
+    const key = masterKeyForAuth("secret-pw", "123456789");
 
     // Empty payload
     {

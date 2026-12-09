@@ -41,8 +41,12 @@ const GroupEntry = struct {
     name: []const u8,
 };
 
+const RawMachine = struct {
+    dev: Device,
+    gid: ?u64,
+};
+
 fn parseEditGroup(arena: Allocator, bytes: []const u8) Allocator.Error!?GroupEntry {
-    if (!wire.valid(bytes)) return null;
     var gid: ?u64 = null;
     var name: []const u8 = "";
 
@@ -62,15 +66,7 @@ fn parseEditGroup(arena: Allocator, bytes: []const u8) Allocator.Error!?GroupEnt
     return .{ .id = id, .name = name };
 }
 
-fn findGroupName(groups: []const GroupEntry, gid: u64) []const u8 {
-    for (groups) |g| {
-        if (g.id == gid) return g.name;
-    }
-    return "";
-}
-
-fn parseAddMachine(arena: Allocator, bytes: []const u8, groups: []const GroupEntry) Allocator.Error!?Device {
-    if (!wire.valid(bytes)) return null;
+fn parseAddMachine(arena: Allocator, bytes: []const u8) Allocator.Error!?RawMachine {
     var id: []const u8 = "";
     var alias: []const u8 = "";
     var online: bool = false;
@@ -97,10 +93,8 @@ fn parseAddMachine(arena: Allocator, bytes: []const u8, groups: []const GroupEnt
     }
     if (id.len == 0) return null;
     return .{
-        .id = id,
-        .alias = alias,
-        .online = online,
-        .group = if (group_id) |gid| findGroupName(groups, gid) else "",
+        .dev = .{ .id = id, .alias = alias, .online = online },
+        .gid = group_id,
     };
 }
 
@@ -113,36 +107,34 @@ pub fn parseDeviceListResp(arena: Allocator, frame: []const u8) ![]const Device 
         return error.RemoteError;
     }
     const notify = local.parseCenterNotify(frame) orelse return error.UnexpectedResponse;
-    if ((notify.msg_id != local.center_msg.get_device_list and notify.msg_id != local.center_msg.get_device_list_legacy) or
-        notify.payload.len == 0)
-    {
+    if (notify.msg_id != local.center_msg.get_device_list and notify.msg_id != local.center_msg.get_device_list_legacy) {
         return error.UnexpectedResponse;
     }
-    const res_bytes = notify.payload;
-    if (!wire.valid(res_bytes)) return error.InvalidWire;
+    if (notify.payload.len == 0) return &.{};
 
-    // Pass 1: collect group_id -> groupname mappings from repeated center.EditGroup (field 4)
-    var groups: std.ArrayList(GroupEntry) = .empty;
-    var it1: wire.Iterator = .init(res_bytes);
-    while (it1.next() catch return error.InvalidWire) |f| {
-        if (f.number == 4 and f.value == .bytes) {
-            if (try parseEditGroup(arena, f.value.bytes)) |g| {
-                try groups.append(arena, g);
-            }
+    var groups: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
+    var raw: std.ArrayList(RawMachine) = .empty;
+    var it: wire.Iterator = .init(notify.payload);
+    while (it.next() catch return error.InvalidWire) |f| {
+        if (f.value != .bytes) continue;
+        switch (f.number) {
+            3 => if (try parseAddMachine(arena, f.value.bytes)) |m| {
+                try raw.append(arena, m);
+            },
+            4 => if (try parseEditGroup(arena, f.value.bytes)) |g| {
+                try groups.put(arena, g.id, g.name);
+            },
+            else => {},
         }
     }
 
-    // Pass 2: collect repeated center.AddMachine (field 3)
-    var list: std.ArrayList(Device) = .empty;
-    var it2: wire.Iterator = .init(res_bytes);
-    while (it2.next() catch return error.InvalidWire) |f| {
-        if (f.number == 3 and f.value == .bytes) {
-            if (try parseAddMachine(arena, f.value.bytes, groups.items)) |dev| {
-                try list.append(arena, dev);
-            }
-        }
+    const out = try arena.alloc(Device, raw.items.len);
+    for (raw.items, 0..) |m, idx| {
+        var d = m.dev;
+        if (m.gid) |gid| d.group = groups.get(gid) orelse "";
+        out[idx] = d;
     }
-    return list.items;
+    return out;
 }
 
 /// Helper used by unit and Fake-IPC E2E tests to construct a `LocalCenterMessageNotify`

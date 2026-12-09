@@ -163,8 +163,6 @@ test {
     _ = @import("transport.zig");
     _ = @import("cmd_session.zig");
     _ = @import("tools/portmap.zig");
-    _ = @import("ws.zig");
-    _ = @import("erizo.zig");
     _ = @import("cmd/status.zig");
     _ = @import("cmd/server.zig");
     _ = @import("cmd/device.zig");
@@ -172,6 +170,7 @@ test {
     _ = @import("cmd/proxy.zig");
     _ = @import("cmd/terminal.zig");
     _ = @import("cmd/exec.zig");
+    _ = @import("cmd/file.zig");
     _ = @import("cmd/debug.zig");
     _ = @import("e2e_test.zig");
 }

@@ -10,7 +10,6 @@ pub const client_field = struct {
     pub const auth_req: u32 = 1;
     pub const conn_req: u32 = 2;
     pub const heartbeat: u32 = 5;
-    pub const get_same_account_device_detail: u32 = 124;
     pub const get_device_list: u32 = 153;
     pub const port_mapping_connect: u32 = 170;
     pub const port_mapping_rule_list: u32 = 171;
@@ -31,7 +30,6 @@ pub const server_field = struct {
 /// Verified `LocalCenterMessageNotify.msg_id` values.
 pub const center_msg = struct {
     pub const cmd_conn_res: u64 = 36;
-    pub const device_detail_resp: u64 = 84;
     pub const get_device_list: u64 = 175; // 0xaf (live 5.5.0.0)
     pub const get_device_list_legacy: u64 = 174; // 0xae
     pub const port_mapping_connect_resp: u64 = 224;
@@ -66,10 +64,7 @@ pub const ErrorResp = struct {
 
 /// Wraps an inner protobuf payload into `LocalClientToServer` at `field_num`.
 pub fn encodeOuterBytes(gpa: Allocator, field_num: u32, payload: []const u8) Allocator.Error![]u8 {
-    var b: wire.Builder = .init(gpa);
-    errdefer b.deinit();
-    try b.bytes(field_num, payload);
-    return b.toOwned();
+    return wire.wrapBytes(gpa, field_num, payload);
 }
 
 /// Builds `LocalClientToServer` { 1 (LocalAuthReq): { 1: field1, 2: field2 } }.
@@ -80,11 +75,6 @@ pub fn encodeLocalAuthReq(gpa: Allocator, field1: u64, field2: u64) Allocator.Er
     try inner.int(1, field1);
     try inner.int(2, field2);
     return encodeOuterBytes(gpa, client_field.auth_req, inner.buf.items);
-}
-
-/// Builds `LocalClientToServer` { 5 (HeartBeatNotify): {} }.
-pub fn encodeHeartbeat(gpa: Allocator) Allocator.Error![]u8 {
-    return encodeOuterBytes(gpa, client_field.heartbeat, &.{});
 }
 
 fn isPrintableAscii(bytes: []const u8) bool {
@@ -114,7 +104,6 @@ pub fn parseAuthRsp(arena: Allocator, frame: []const u8) Allocator.Error!?AuthRs
 /// Decodes `LocalServerToClient` field 26 (`LocalCenterMessageNotify`).
 pub fn parseCenterNotify(frame: []const u8) ?CenterNotify {
     const notify_bytes = wire.blob(frame, server_field.center_notify) orelse return null;
-    if (!wire.valid(notify_bytes)) return null;
 
     var out: CenterNotify = .{};
     var it: wire.Iterator = .init(notify_bytes);
@@ -139,30 +128,27 @@ pub fn parseCenterNotify(frame: []const u8) ?CenterNotify {
 }
 
 fn scanErrorFields(data: []const u8, depth: usize) ?ErrorResp {
-    if (depth > 3 or !wire.valid(data)) return null;
+    if (depth > 3) return null;
     var out: ErrorResp = .{};
-    var has_code = false;
+    var nested_err: ?ErrorResp = null;
     var it: wire.Iterator = .init(data);
-    while (it.next() catch null) |f| {
+    while (it.next() catch return null) |f| {
         switch (f.value) {
             .varint => |v| {
-                if (!has_code) {
-                    out.code = v;
-                    has_code = true;
-                }
+                if (f.number == 1) out.code = v;
             },
             .bytes => |b| {
-                if (out.message.len == 0 and isReadableUtf8(b)) {
+                if (f.number == 2 and isReadableUtf8(b)) {
                     out.message = b;
-                } else if (depth < 3 and wire.valid(b)) {
-                    if (scanErrorFields(b, depth + 1)) |nested| return nested;
+                } else if (depth < 3 and nested_err == null and b.len > 0) {
+                    nested_err = scanErrorFields(b, depth + 1);
                 }
             },
             else => {},
         }
     }
-    if (has_code and out.code != 0) return out;
-    return null;
+    if (out.code != 0) return out;
+    return nested_err;
 }
 
 /// Extracts a Center error envelope from `LocalCenterMessageNotify` (field 26).
@@ -184,15 +170,21 @@ pub fn parseErrorResp(frame: []const u8) ?ErrorResp {
 /// True for unsolicited server push frames (heartbeat, sync_push, abtest_push, center_conn_status)
 /// that do not carry `auth_rsp` (field 1) or `center_notify` (field 26).
 pub fn isAsyncPush(frame: []const u8) bool {
-    if (!wire.valid(frame)) return false;
-    if (wire.hasField(frame, &.{ server_field.auth_rsp, server_field.center_notify })) return false;
-    return wire.hasField(frame, &.{
-        server_field.heartbeat,
-        server_field.center_conn_status,
-        server_field.sync_push,
-        server_field.abtest_push,
-        server_field.httpdns_push,
-    });
+    var has_push = false;
+    var it: wire.Iterator = .init(frame);
+    while (it.next() catch return false) |f| {
+        switch (f.number) {
+            server_field.auth_rsp, server_field.center_notify => return false,
+            server_field.heartbeat,
+            server_field.center_conn_status,
+            server_field.sync_push,
+            server_field.abtest_push,
+            server_field.httpdns_push,
+            => has_push = true,
+            else => {},
+        }
+    }
+    return has_push;
 }
 
 fn isReadableUtf8(bytes: []const u8) bool {
@@ -228,7 +220,10 @@ fn writeWireNode(writer: anytype, data: []const u8, depth: usize, max_depth: usi
                     try writer.print("field {d} (bytes, {d}B, nested):\n", .{ f.number, b.len });
                     try writeWireNode(writer, b, depth + 1, max_depth, show_values);
                 } else if (show_values and isReadableUtf8(b)) {
-                    const preview_len = @min(b.len, 96);
+                    var preview_len = @min(b.len, 96);
+                    if (preview_len < b.len) {
+                        while (preview_len > 0 and (b[preview_len] & 0xc0) == 0x80) preview_len -= 1;
+                    }
                     try writer.print("field {d} (string, {d}B) = \"{s}\"{s}\n", .{
                         f.number,
                         b.len,
@@ -245,16 +240,12 @@ fn writeWireNode(writer: anytype, data: []const u8, depth: usize, max_depth: usi
 
 // --- Tests ------------------------------------------------------------------------------------
 
-test "encodeLocalAuthReq and encodeHeartbeat match verified wire format" {
+test "encodeLocalAuthReq matches verified wire format" {
     const testing = std.testing;
 
     const auth = try encodeLocalAuthReq(testing.allocator, 1, 2);
     defer testing.allocator.free(auth);
     try testing.expectEqualSlices(u8, &.{ 0x0a, 0x04, 0x08, 0x01, 0x10, 0x02 }, auth);
-
-    const hb = try encodeHeartbeat(testing.allocator);
-    defer testing.allocator.free(hb);
-    try testing.expectEqualSlices(u8, &.{ 0x2a, 0x00 }, hb);
 }
 
 test "parseAuthRsp extracts 9-digit device_id from LocalAuthRsp" {

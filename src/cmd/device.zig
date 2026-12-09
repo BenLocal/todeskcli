@@ -8,7 +8,7 @@ const eql = app_mod.eql;
 const isFlag = app_mod.isFlag;
 const ipc = @import("../ipc.zig");
 const output = @import("../output.zig");
-const proto_device = @import("../proto/device.zig");
+const target = @import("../target.zig");
 const local = @import("../proto/local.zig");
 
 pub fn run(app: *App, args: []const [:0]const u8) !Exit {
@@ -40,6 +40,7 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     }
 
     const cfg = try app.loadConfigBestEffort();
+    const explicit_user = cli_user != null or app.userId(cfg).len != 0;
     const initial_uid_str = cli_user orelse app.resolveUserId(cfg, "");
     if (initial_uid_str.len == 0) {
         return app.fail(
@@ -59,39 +60,25 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     defer client.close();
 
     const auth_info = try client.handshakeAuth(app.arena);
-    const resolved_uid_str = if (cli_user != null or app.userId(cfg).len != 0)
-        initial_uid_str
-    else
-        app.resolveUserId(cfg, auth_info.device_id);
-    const uid = if (resolved_uid_str.len != 0)
-        std.fmt.parseInt(u64, resolved_uid_str, 10) catch initial_uid
-    else
-        initial_uid;
-
-    const req = try proto_device.encodeGetDeviceListReq(app.gpa, uid, 0, team_id, 0);
-    defer app.gpa.free(req);
-    try client.sendFrame(req);
-
-    const resp = client.recvCenterNotify() catch |err| {
-        return app.fail(.connect, "failed reading device list response: {t}", .{err});
+    const uid = if (explicit_user or auth_info.device_id.len == 0)
+        initial_uid
+    else blk: {
+        const resolved_uid_str = app.resolveUserId(cfg, auth_info.device_id);
+        break :blk if (resolved_uid_str.len != 0)
+            std.fmt.parseInt(u64, resolved_uid_str, 10) catch initial_uid
+        else
+            initial_uid;
     };
-    defer app.gpa.free(resp);
 
-    const devices = proto_device.parseDeviceListResp(app.arena, resp) catch |err| switch (err) {
-        error.NotSignedIn => {
-            return app.fail(
-                .not_signed_in,
-                "Center rejected request with code {d} (not signed in or mismatched user_id={d})",
-                .{ local.center_code.not_signed_in, uid },
-            );
-        },
-        error.RemoteError => {
-            if (local.parseErrorResp(resp)) |e| {
-                return app.fail(.remote, "remote error code {d}: {s}", .{ e.code, e.message });
-            }
-            return app.fail(.remote, "remote error", .{});
-        },
-        else => return app.fail(.other, "cannot parse device list response: {t}", .{err}),
+    const devices = switch (try target.fetchDevices(app, &client, uid, team_id)) {
+        .ok => |devs| devs,
+        .end_of_stream => return app.fail(.connect, "failed reading device list response: EndOfStream", .{}),
+        .not_signed_in => return app.fail(
+            .not_signed_in,
+            "Center rejected request with code {d} (not signed in or mismatched user_id={d})",
+            .{ local.center_code.not_signed_in, uid },
+        ),
+        .exit => |code| return code,
     };
 
     if (json_out) {

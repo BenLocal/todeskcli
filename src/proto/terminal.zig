@@ -9,17 +9,13 @@ const local = @import("local.zig");
 
 pub const conn_type_cmd: u32 = 0x801;
 
-/// Relay & Licode ticket returned in `LocalCenterMessageNotify` (`msg_id=36`) for `ConnIdReq(0x801)`.
-/// Secret fields (`cer`, `licode_room`) must never be logged.
+/// Relay ticket returned in `LocalCenterMessageNotify` (`msg_id=36`) for `ConnIdReq(0x801)`.
+/// Secret field `cer` must never be logged.
 pub const CmdConnTicket = struct {
     relay_host: []const u8 = "",
     relay_port: u16 = 0,
     cer: []const u8 = "",
     target_id: []const u8 = "",
-    connect_id: []const u8 = "",
-    ec_address: []const u8 = "",
-    licode_room: []const u8 = "",
-    licode_fingerprint: []const u8 = "",
 };
 
 /// Encodes `LocalClientToServer` field 2 (`ConnIdReq { 1: 0x801, 2: dest_id }`) for remote terminal.
@@ -41,7 +37,6 @@ pub fn parseCmdConnRes(arena: Allocator, frame: []const u8) !CmdConnTicket {
     if (notify.msg_id != local.center_msg.cmd_conn_res or notify.payload.len == 0) {
         return error.UnexpectedResponse;
     }
-    if (!wire.valid(notify.payload)) return error.InvalidWire;
 
     var ticket: CmdConnTicket = .{};
     var it: wire.Iterator = .init(notify.payload);
@@ -58,21 +53,6 @@ pub fn parseCmdConnRes(arena: Allocator, frame: []const u8) !CmdConnTicket {
             },
             5 => if (f.value == .bytes) {
                 ticket.target_id = try arena.dupe(u8, f.value.bytes);
-            },
-            16 => if (f.value == .bytes) {
-                ticket.connect_id = try arena.dupe(u8, f.value.bytes);
-            },
-            23 => if (f.value == .bytes and wire.valid(f.value.bytes)) {
-                var lc: wire.Iterator = .init(f.value.bytes);
-                while (lc.next() catch null) |lf| {
-                    if (lf.value != .bytes) continue;
-                    switch (lf.number) {
-                        1 => ticket.ec_address = try arena.dupe(u8, lf.value.bytes),
-                        2 => ticket.licode_room = try arena.dupe(u8, lf.value.bytes),
-                        3 => ticket.licode_fingerprint = try arena.dupe(u8, lf.value.bytes),
-                        else => {},
-                    }
-                }
             },
             else => {},
         }
@@ -132,11 +112,9 @@ pub const AuthRequest = struct {
 pub const AuthResult = struct {
     status: AuthStatus = .ok,
     host_version: []const u8 = "",
-    host_info: []const u8 = "",
     host_name: []const u8 = "",
     host_os: u32 = 0,
     session_key: []const u8 = "",
-    support_ai_term: bool = false,
     support_raw_terminal: bool = false,
 };
 
@@ -155,21 +133,6 @@ pub const HostToClient = struct {
     auth_result: ?AuthResult = null,
     text_event: ?TextEvent = null,
     cmd_packet: ?CmdPacket = null,
-};
-
-pub const PtySessionAction = enum(u32) {
-    unspecified = 0,
-    list = 1,
-    new = 2,
-    attach = 3,
-    detach = 4,
-    destroy = 5,
-    destroy_all = 6,
-    rename = 7,
-    screen_snapshot = 8,
-    scrollback_chunk = 9,
-    sync_complete = 10,
-    _,
 };
 
 pub const PtyShellType = enum(u32) {
@@ -203,24 +166,6 @@ pub const PtyShellType = enum(u32) {
     }
 };
 
-pub const CmdPtySessionInfo = struct {
-    session_id: []const u8 = "",
-    name: []const u8 = "",
-    shell: PtyShellType = .unspecified,
-    cols: u32 = 0,
-    rows: u32 = 0,
-    running: bool = false,
-};
-
-pub const CmdPtySessionPayload = struct {
-    action: PtySessionAction = .unspecified,
-    session_id: []const u8 = "",
-    cols: u32 = 0,
-    rows: u32 = 0,
-    shell: PtyShellType = .unspecified,
-    sessions: []const CmdPtySessionInfo = &.{},
-};
-
 pub const CmdPtyStreamPayload = struct {
     session_id: []const u8 = "",
     data: []const u8 = "",
@@ -233,15 +178,11 @@ pub const CmdPacket = struct {
     seq: u64 = 0,
     flag: bool = false,
     payload: ?CmdPacketPayload = null,
-    pty_session: ?CmdPtySessionPayload = null,
     pty_stream: ?CmdPtyStreamPayload = null,
 };
 
 pub const packet_type_text: u32 = 0;
 pub const packet_type_command: u32 = 1;
-pub const packet_type_payload: u32 = 2;
-pub const packet_type_pty_session: u32 = 6;
-pub const packet_type_pty_stream: u32 = 7;
 
 /// Encodes `ClientToHost { 4 (auth_request): AuthRequest }`. Never logs `password`.
 pub fn encodeClientAuthRequest(gpa: Allocator, req: AuthRequest) Allocator.Error![]u8 {
@@ -256,10 +197,7 @@ pub fn encodeClientAuthRequest(gpa: Allocator, req: AuthRequest) Allocator.Error
     if (req.auth_flag != 0) try ar.int(6, req.auth_flag);
     if (req.client_os != 0) try ar.int(9, req.client_os);
 
-    var c2h: wire.Builder = .init(gpa);
-    errdefer c2h.deinit();
-    try c2h.bytes(peer_field.c2h_auth_request, ar.buf.items);
-    return c2h.toOwned();
+    return wire.wrapBytes(gpa, peer_field.c2h_auth_request, ar.buf.items);
 }
 
 /// Encodes `ClientToHost { 27 (cmd_event): CmdPacket { 2: cmd_text, 4: flag } }`.
@@ -270,10 +208,7 @@ pub fn encodeClientCmdText(gpa: Allocator, cmd_text: []const u8, flag: bool) All
     if (cmd_text.len != 0) try pkt.bytes(2, cmd_text);
     if (flag) try pkt.int(4, 1);
 
-    var c2h: wire.Builder = .init(gpa);
-    errdefer c2h.deinit();
-    try c2h.bytes(peer_field.c2h_cmd_event, pkt.buf.items);
-    return c2h.toOwned();
+    return wire.wrapBytes(gpa, peer_field.c2h_cmd_event, pkt.buf.items);
 }
 
 /// Encodes `ClientToHost { 27 (cmd_event): CmdPacket { 1: 1, 3: cmd_code, 4: flag } }`.
@@ -284,146 +219,13 @@ pub fn encodeClientCmdCommand(gpa: Allocator, cmd_code: u32, flag: bool) Allocat
     if (cmd_code != 0) try pkt.int(3, cmd_code);
     if (flag) try pkt.int(4, 1);
 
-    var c2h: wire.Builder = .init(gpa);
-    errdefer c2h.deinit();
-    try c2h.bytes(peer_field.c2h_cmd_event, pkt.buf.items);
-    return c2h.toOwned();
-}
-
-/// Encodes `ClientToHost { 27 (cmd_event): CmdPacket { 1: 2, 5: CmdPacketPayload { 1: kind, 2: data } } }`.
-pub fn encodeClientCmdPayload(gpa: Allocator, kind: u32, data: []const u8) Allocator.Error![]u8 {
-    var inner: wire.Builder = .init(gpa);
-    defer inner.deinit();
-    if (kind != 0) try inner.int(1, kind);
-    if (data.len != 0) try inner.bytes(2, data);
-
-    var pkt: wire.Builder = .init(gpa);
-    defer pkt.deinit();
-    try pkt.int(1, packet_type_payload);
-    try pkt.bytes(5, inner.buf.items);
-
-    var c2h: wire.Builder = .init(gpa);
-    errdefer c2h.deinit();
-    try c2h.bytes(peer_field.c2h_cmd_event, pkt.buf.items);
-    return c2h.toOwned();
-}
-
-fn encodeSessionInfo(gpa: Allocator, info: CmdPtySessionInfo) Allocator.Error![]u8 {
-    var b: wire.Builder = .init(gpa);
-    errdefer b.deinit();
-    if (info.session_id.len != 0) try b.bytes(1, info.session_id);
-    if (info.name.len != 0) try b.bytes(2, info.name);
-    if (@backingInt(info.shell) != 0) try b.int(3, @backingInt(info.shell));
-    if (info.cols != 0) try b.int(4, info.cols);
-    if (info.rows != 0) try b.int(5, info.rows);
-    if (info.running) try b.int(6, 1);
-    return b.toOwned();
-}
-
-pub fn encodeSessionPacket(gpa: Allocator, seq: u64, payload: CmdPtySessionPayload) Allocator.Error![]u8 {
-    var inner: wire.Builder = .init(gpa);
-    defer inner.deinit();
-    if (@backingInt(payload.action) != 0) try inner.int(1, @backingInt(payload.action));
-    if (payload.session_id.len != 0) try inner.bytes(2, payload.session_id);
-    if (payload.cols != 0) try inner.int(3, payload.cols);
-    if (payload.rows != 0) try inner.int(4, payload.rows);
-    if (@backingInt(payload.shell) != 0) try inner.int(5, @backingInt(payload.shell));
-    for (payload.sessions) |s| {
-        const s_bytes = try encodeSessionInfo(gpa, s);
-        defer gpa.free(s_bytes);
-        try inner.bytes(6, s_bytes);
-    }
-
-    var pkt: wire.Builder = .init(gpa);
-    errdefer pkt.deinit();
-    try pkt.int(1, packet_type_pty_session);
-    if (seq != 0) try pkt.int(3, seq);
-    try pkt.bytes(6, inner.buf.items);
-    return pkt.toOwned();
-}
-
-pub fn encodeStreamPacket(gpa: Allocator, seq: u64, payload: CmdPtyStreamPayload) Allocator.Error![]u8 {
-    var inner: wire.Builder = .init(gpa);
-    defer inner.deinit();
-    if (payload.session_id.len != 0) try inner.bytes(1, payload.session_id);
-    if (payload.data.len != 0) try inner.bytes(2, payload.data);
-    if (payload.exit_code) |ec| try inner.int(3, @bitCast(@as(i64, ec)));
-
-    var pkt: wire.Builder = .init(gpa);
-    errdefer pkt.deinit();
-    try pkt.int(1, packet_type_pty_stream);
-    if (seq != 0) try pkt.int(3, seq);
-    try pkt.bytes(7, inner.buf.items);
-    return pkt.toOwned();
-}
-
-fn parseSessionInfo(arena: Allocator, bytes: []const u8) !CmdPtySessionInfo {
-    if (!wire.valid(bytes)) return error.InvalidWire;
-    var out: CmdPtySessionInfo = .{};
-    var it: wire.Iterator = .init(bytes);
-    while (try it.next()) |f| {
-        switch (f.number) {
-            1 => if (f.value == .bytes) {
-                out.session_id = try arena.dupe(u8, f.value.bytes);
-            },
-            2 => if (f.value == .bytes) {
-                out.name = try arena.dupe(u8, f.value.bytes);
-            },
-            3 => if (f.value == .varint) {
-                out.shell = @fromBackingInt(@intCast(@as(u32, @truncate(f.value.varint))));
-            },
-            4 => if (f.value == .varint) {
-                out.cols = @truncate(f.value.varint);
-            },
-            5 => if (f.value == .varint) {
-                out.rows = @truncate(f.value.varint);
-            },
-            6 => if (f.value == .varint) {
-                out.running = f.value.varint != 0;
-            },
-            else => {},
-        }
-    }
-    return out;
-}
-
-fn parseSessionPayload(arena: Allocator, bytes: []const u8) !CmdPtySessionPayload {
-    if (!wire.valid(bytes)) return error.InvalidWire;
-    var out: CmdPtySessionPayload = .{};
-    var sessions: std.ArrayList(CmdPtySessionInfo) = .empty;
-    var it: wire.Iterator = .init(bytes);
-    while (try it.next()) |f| {
-        switch (f.number) {
-            1 => if (f.value == .varint) {
-                out.action = @fromBackingInt(@intCast(@as(u32, @truncate(f.value.varint))));
-            },
-            2 => if (f.value == .bytes) {
-                out.session_id = try arena.dupe(u8, f.value.bytes);
-            },
-            3 => if (f.value == .varint) {
-                out.cols = @truncate(f.value.varint);
-            },
-            4 => if (f.value == .varint) {
-                out.rows = @truncate(f.value.varint);
-            },
-            5 => if (f.value == .varint) {
-                out.shell = @fromBackingInt(@intCast(@as(u32, @truncate(f.value.varint))));
-            },
-            6 => if (f.value == .bytes) {
-                try sessions.append(arena, try parseSessionInfo(arena, f.value.bytes));
-            },
-            else => {},
-        }
-    }
-    out.sessions = sessions.items;
-    return out;
+    return wire.wrapBytes(gpa, peer_field.c2h_cmd_event, pkt.buf.items);
 }
 
 fn parseStreamPayload(arena: Allocator, bytes: []const u8) !CmdPtyStreamPayload {
-    if (!wire.valid(bytes)) return error.InvalidWire;
     var out: CmdPtyStreamPayload = .{};
     var it: wire.Iterator = .init(bytes);
-    while (try it.next()) |f| {
+    while (it.next() catch return error.InvalidWire) |f| {
         switch (f.number) {
             1 => if (f.value == .bytes) {
                 out.session_id = try arena.dupe(u8, f.value.bytes);
@@ -441,10 +243,9 @@ fn parseStreamPayload(arena: Allocator, bytes: []const u8) !CmdPtyStreamPayload 
 }
 
 fn parseCmdPacketPayload(arena: Allocator, bytes: []const u8) !CmdPacketPayload {
-    if (!wire.valid(bytes)) return error.InvalidWire;
     var out: CmdPacketPayload = .{};
     var it: wire.Iterator = .init(bytes);
-    while (try it.next()) |f| {
+    while (it.next() catch return error.InvalidWire) |f| {
         switch (f.number) {
             1 => if (f.value == .varint) {
                 out.kind = @truncate(f.value.varint);
@@ -459,10 +260,9 @@ fn parseCmdPacketPayload(arena: Allocator, bytes: []const u8) !CmdPacketPayload 
 }
 
 pub fn parsePacket(arena: Allocator, bytes: []const u8) !CmdPacket {
-    if (!wire.valid(bytes)) return error.InvalidWire;
     var out: CmdPacket = .{};
     var it: wire.Iterator = .init(bytes);
-    while (try it.next()) |f| {
+    while (it.next() catch return error.InvalidWire) |f| {
         switch (f.number) {
             1 => if (f.value == .varint) {
                 out.packet_type = @truncate(f.value.varint);
@@ -479,9 +279,6 @@ pub fn parsePacket(arena: Allocator, bytes: []const u8) !CmdPacket {
             5 => if (f.value == .bytes) {
                 out.payload = try parseCmdPacketPayload(arena, f.value.bytes);
             },
-            6 => if (f.value == .bytes) {
-                out.pty_session = try parseSessionPayload(arena, f.value.bytes);
-            },
             7 => if (f.value == .bytes) {
                 out.pty_stream = try parseStreamPayload(arena, f.value.bytes);
             },
@@ -492,10 +289,9 @@ pub fn parsePacket(arena: Allocator, bytes: []const u8) !CmdPacket {
 }
 
 fn parseAuthResult(arena: Allocator, bytes: []const u8) !AuthResult {
-    if (!wire.valid(bytes)) return error.InvalidWire;
     var out: AuthResult = .{};
     var it: wire.Iterator = .init(bytes);
-    while (try it.next()) |f| {
+    while (it.next() catch return error.InvalidWire) |f| {
         switch (f.number) {
             1 => if (f.value == .varint) {
                 out.status = @fromBackingInt(@intCast(@as(u32, @truncate(f.value.varint))));
@@ -506,20 +302,21 @@ fn parseAuthResult(arena: Allocator, bytes: []const u8) !AuthResult {
             4 => if (f.value == .bytes) {
                 out.host_version = try arena.dupe(u8, f.value.bytes);
             },
-            5 => if (f.value == .bytes) {
-                out.host_info = try arena.dupe(u8, f.value.bytes);
-            },
             6 => if (f.value == .varint) {
                 out.host_os = @truncate(f.value.varint);
             },
-            11 => if (f.value == .bytes and wire.valid(f.value.bytes)) {
+            11 => if (f.value == .bytes) {
                 // PeerHandshakeInfo capability entries: nested messages with { 1: cap_id, 2: bool }.
                 var p: wire.Iterator = .init(f.value.bytes);
                 while (p.next() catch null) |pf| {
-                    if (pf.value != .bytes or !wire.valid(pf.value.bytes)) continue;
-                    const cap_id = wire.uint(pf.value.bytes, 1) orelse continue;
-                    const cap_val = (wire.uint(pf.value.bytes, 2) orelse 0) != 0;
-                    if (cap_id == 0x74) out.support_ai_term = cap_val;
+                    if (pf.value != .bytes) continue;
+                    var cap_id: ?u64 = null;
+                    var cap_val: bool = false;
+                    var ci: wire.Iterator = .init(pf.value.bytes);
+                    while (ci.next() catch continue) |cf| {
+                        if (cf.value != .varint) continue;
+                        if (cf.number == 1) cap_id = cf.value.varint else if (cf.number == 2) cap_val = (cf.value.varint != 0);
+                    }
                     if (cap_id == 0x7b) out.support_raw_terminal = cap_val;
                 }
             },
@@ -533,10 +330,9 @@ fn parseAuthResult(arena: Allocator, bytes: []const u8) !AuthResult {
 }
 
 fn parseTextEvent(arena: Allocator, bytes: []const u8) !TextEvent {
-    if (!wire.valid(bytes)) return error.InvalidWire;
     var out: TextEvent = .{};
     var it: wire.Iterator = .init(bytes);
-    while (try it.next()) |f| {
+    while (it.next() catch return error.InvalidWire) |f| {
         switch (f.number) {
             1 => if (f.value == .bytes) {
                 out.text = try arena.dupe(u8, f.value.bytes);
@@ -554,10 +350,9 @@ fn parseTextEvent(arena: Allocator, bytes: []const u8) !TextEvent {
 }
 
 pub fn parseHostToClient(arena: Allocator, bytes: []const u8) !HostToClient {
-    if (!wire.valid(bytes)) return error.InvalidWire;
     var out: HostToClient = .{};
     var it: wire.Iterator = .init(bytes);
-    while (try it.next()) |f| {
+    while (it.next() catch return error.InvalidWire) |f| {
         switch (f.number) {
             peer_field.h2c_auth_result => if (f.value == .bytes) {
                 out.auth_result = try parseAuthResult(arena, f.value.bytes);
@@ -621,58 +416,6 @@ test "PtyShellType parses supported names and rejects unknown values" {
     try testing.expectEqual(PtyShellType.git_bash, PtyShellType.parse("git-bash").?);
     try testing.expectEqualStrings("git_bash", PtyShellType.git_bash.name());
     try testing.expect(PtyShellType.parse("fish") == null);
-}
-
-test "encodeSessionPacket and parsePacket round-trip session actions and info lists" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const pkt_bytes = try encodeSessionPacket(testing.allocator, 42, .{
-        .action = .list,
-        .session_id = "s-1",
-        .cols = 120,
-        .rows = 40,
-        .shell = .wsl,
-        .sessions = &.{
-            .{ .session_id = "s-1", .name = "zsh", .shell = .auto, .cols = 120, .rows = 40, .running = true },
-        },
-    });
-    defer testing.allocator.free(pkt_bytes);
-
-    const decoded = try parsePacket(arena, pkt_bytes);
-    try testing.expectEqual(packet_type_pty_session, decoded.packet_type);
-    try testing.expectEqual(@as(u64, 42), decoded.seq);
-    const sess = decoded.pty_session orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(PtySessionAction.list, sess.action);
-    try testing.expectEqualStrings("s-1", sess.session_id);
-    try testing.expectEqual(@as(u32, 120), sess.cols);
-    try testing.expectEqual(@as(u32, 40), sess.rows);
-    try testing.expectEqual(PtyShellType.wsl, sess.shell);
-    try testing.expectEqual(@as(usize, 1), sess.sessions.len);
-    try testing.expectEqualStrings("zsh", sess.sessions[0].name);
-    try testing.expect(sess.sessions[0].running);
-}
-
-test "encodeStreamPacket and parsePacket round-trip PTY stream data and exit code" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const pkt_bytes = try encodeStreamPacket(testing.allocator, 9, .{
-        .session_id = "s-1",
-        .data = "ls -la\r",
-        .exit_code = 0,
-    });
-    defer testing.allocator.free(pkt_bytes);
-
-    const decoded = try parsePacket(arena, pkt_bytes);
-    try testing.expectEqual(packet_type_pty_stream, decoded.packet_type);
-    try testing.expectEqual(@as(u64, 9), decoded.seq);
-    const stream = decoded.pty_stream orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("s-1", stream.session_id);
-    try testing.expectEqualStrings("ls -la\r", stream.data);
-    try testing.expectEqual(@as(?i32, 0), stream.exit_code);
 }
 
 test "encodeCmdConnIdReq and parseCmdConnRes round-trip ConnIdReq(0x801) and msg_id=36 tickets" {
