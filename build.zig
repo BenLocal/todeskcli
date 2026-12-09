@@ -41,4 +41,17 @@ pub fn build(b: *std.Build) void {
     });
     b.step("test", "Run unit and E2E tests").dependOn(&b.addRunArtifact(tests).step);
     b.step("test-build", "Compile unit and E2E tests without running").dependOn(&tests.step);
+
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_mod.addOptions("build_options", options);
+    const bench_exe = b.addExecutable(.{
+        .name = "todeskcli-bench",
+        .root_module = bench_mod,
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    b.step("bench", "Run hot-path benchmarks").dependOn(&run_bench.step);
 }
