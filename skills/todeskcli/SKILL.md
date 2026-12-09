@@ -17,6 +17,7 @@ Run `todeskcli` on the machine with the local ToDesk client and service. Check `
 ## Port forwarding
 
 - Start a temporary TCP mapping with `todeskcli portmap DEVICE -L 127.0.0.1:15432:REMOTE_HOST:REMOTE_PORT --no-reconnect`. Replace the device, remote host and port with the user's destination and choose a free local port. `REMOTE_HOST` is resolved from the remote device's side. Use `127.0.0.1` there for a service running on the remote device itself.
+- Port forwarding requires the remote device to be signed into the same ToDesk account (`same_account: true` in `todeskcli device ls --json`, decoded from `center.AddMachine` `field 17`). Otherwise Center rejects ticket requests with error `30043`.
 - Keep the command running while using the forwarded port. Verify it with a request to the intended application through the local port, then stop the process when the temporary mapping is no longer needed.
 - Use `todeskcli portmap list DEVICE --json` to inspect saved rules. Use `todeskcli portmap --help` for `add`, `rm`, and `up` when the user requests a saved rule. Use `todeskcli proxy DEVICE HOST PORT` for a stdio bridge such as SSH `ProxyCommand`. Keep proxy stdout connected to the calling program.
 - If `portmap` returns `failed reading portmap connect ticket: EndOfStream`, the local service closed the connection before returning a relay ticket. Check the service and account with the commands above. Report a tunnel as working only after the destination responds through it.

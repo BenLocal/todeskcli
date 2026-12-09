@@ -100,6 +100,13 @@ pub const App = struct {
                     if (e.code == local.center_code.not_signed_in) {
                         return app.fail(.not_signed_in, "ToDesk_Service is not signed in (code {d})", .{e.code});
                     }
+                    if (e.code == local.center_code.same_account_required) {
+                        return app.fail(
+                            .remote,
+                            "remote error code {d}: {s} (remote device must sign in with the same ToDesk account; check `todeskcli device list` same_account)",
+                            .{ e.code, e.message },
+                        );
+                    }
                     return app.fail(.remote, "remote error code {d}: {s}", .{ e.code, e.message });
                 }
             }

@@ -5,7 +5,7 @@
 //!   center.GetDeviceListRes (inside LocalCenterMessageNotify field 26, msg_id=175):
 //!     field 1 (varint) = userid / cursor
 //!     field 2 (varint) = next_cursor (-1 when complete)
-//!     field 3 (repeated center.AddMachine): 1:id, 2:pass (ignored), 3:mark(alias), 4:group_id, 5:text, 6:online
+//!     field 3 (repeated center.AddMachine): 1:id, 2:pass (ignored), 3:mark(alias), 4:group_id, 5:text, 6:online, 17:same_account
 //!     field 4 (repeated center.EditGroup):  1:group_id, 2:groupname
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -16,6 +16,7 @@ pub const Device = struct {
     id: []const u8,
     alias: []const u8 = "",
     online: bool = false,
+    same_account: bool = false,
     group: []const u8 = "",
 };
 
@@ -70,6 +71,7 @@ fn parseAddMachine(arena: Allocator, bytes: []const u8) Allocator.Error!?RawMach
     var id: []const u8 = "";
     var alias: []const u8 = "";
     var online: bool = false;
+    var same_account: bool = false;
     var group_id: ?u64 = null;
 
     var it: wire.Iterator = .init(bytes);
@@ -88,12 +90,15 @@ fn parseAddMachine(arena: Allocator, bytes: []const u8) Allocator.Error!?RawMach
             6 => if (f.value == .varint) {
                 online = f.value.varint != 0;
             },
+            17 => if (f.value == .varint) {
+                same_account = f.value.varint != 0;
+            },
             else => {},
         }
     }
     if (id.len == 0) return null;
     return .{
-        .dev = .{ .id = id, .alias = alias, .online = online },
+        .dev = .{ .id = id, .alias = alias, .online = online, .same_account = same_account },
         .gid = group_id,
     };
 }
@@ -167,6 +172,7 @@ pub fn encodeTestDeviceListResp(gpa: Allocator, devices: []const Device) Allocat
         if (dev.alias.len != 0) try machine.bytes(3, dev.alias);
         if (gid != 0) try machine.int(4, gid);
         if (dev.online) try machine.int(6, 1);
+        if (dev.same_account) try machine.int(17, 1);
         try res.bytes(3, machine.buf.items);
     }
 
@@ -210,7 +216,7 @@ test "parseDeviceListResp decodes AddMachine + EditGroup and maps 10027" {
     const arena = arena_state.allocator();
 
     const frame = try encodeTestDeviceListResp(testing.allocator, &.{
-        .{ .id = "123456789", .alias = "office-linux", .online = true, .group = "work" },
+        .{ .id = "123456789", .alias = "office-linux", .online = true, .same_account = true, .group = "work" },
         .{ .id = "987654321", .alias = "backup", .online = false, .group = "" },
         .{ .id = "555666777", .alias = "lab", .online = true, .group = "work" },
     });
@@ -221,9 +227,12 @@ test "parseDeviceListResp decodes AddMachine + EditGroup and maps 10027" {
     try testing.expectEqualStrings("123456789", devs[0].id);
     try testing.expectEqualStrings("office-linux", devs[0].alias);
     try testing.expect(devs[0].online);
+    try testing.expect(devs[0].same_account);
     try testing.expectEqualStrings("work", devs[0].group);
     try testing.expect(!devs[1].online);
+    try testing.expect(!devs[1].same_account);
     try testing.expectEqualStrings("", devs[1].group);
+    try testing.expect(!devs[2].same_account);
     try testing.expectEqualStrings("work", devs[2].group);
 
     // 10027 error mapping (real LocalCenterMessageNotify msg_id=249 wrapper)

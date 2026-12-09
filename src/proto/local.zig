@@ -44,6 +44,7 @@ pub const center_sub_type = struct {
 /// Known Center error codes returned inside `LocalCenterMessageNotify` (`msg_id=249`).
 pub const center_code = struct {
     pub const not_signed_in: u64 = 10027;
+    pub const same_account_required: u64 = 30043;
 };
 
 pub const AuthRspInfo = struct {

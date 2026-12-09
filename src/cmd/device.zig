@@ -84,12 +84,13 @@ pub fn run(app: *App, args: []const [:0]const u8) !Exit {
     if (json_out) {
         try output.writeJson(app.out, devices);
     } else {
-        try output.writeRow(app.out, &.{ "ID", "ALIAS", "ONLINE", "GROUP" });
+        try output.writeRow(app.out, &.{ "ID", "ALIAS", "ONLINE", "SAME_ACCOUNT", "GROUP" });
         for (devices) |d| {
             try output.writeRow(app.out, &.{
                 d.id,
                 if (d.alias.len != 0) d.alias else "-",
                 if (d.online) "online" else "offline",
+                if (d.same_account) "yes" else "no",
                 if (d.group.len != 0) d.group else "-",
             });
         }

@@ -295,8 +295,8 @@ fn fakeServiceWithRelay(srv: *net.Server, io: Io, gpa: Allocator, mode: Mode, re
                     .not_signed_in => try sendNotSignedIn(gpa, conn, io),
                     .signed_in, .portmap_same_account_err => {
                         const resp = try proto_device.encodeTestDeviceListResp(gpa, &.{
-                            .{ .id = "123456789", .alias = "linux-host", .online = true, .group = "ops" },
-                            .{ .id = "987654321", .alias = "win-host", .online = false, .group = "dev" },
+                            .{ .id = "123456789", .alias = "linux-host", .online = true, .same_account = true, .group = "ops" },
+                            .{ .id = "987654321", .alias = "win-host", .online = false, .same_account = false, .group = "dev" },
                         });
                         defer gpa.free(resp);
                         try writeTcpFrame(conn, io, resp);
@@ -449,7 +449,16 @@ test "E2E: device list returns valid JSON when signed in" {
     try testing.expectEqualStrings("123456789", parsed.value[0].id);
     try testing.expectEqualStrings("linux-host", parsed.value[0].alias);
     try testing.expect(parsed.value[0].online);
+    try testing.expect(parsed.value[0].same_account);
     try testing.expect(!parsed.value[1].online);
+    try testing.expect(!parsed.value[1].same_account);
+
+    const res_tbl = try runCliWithIpc(io, testing.allocator, &ipc_srv, .signed_in, &.{ "dev", "ls", "--user", "10001" });
+    defer res_tbl.deinit(testing.allocator);
+    try testing.expectEqual(Exit.ok, res_tbl.exit);
+    try testing.expect(std.mem.indexOf(u8, res_tbl.stdout, "SAME_ACCOUNT") != null);
+    try testing.expect(std.mem.indexOf(u8, res_tbl.stdout, "yes") != null);
+    try testing.expect(std.mem.indexOf(u8, res_tbl.stdout, "no") != null);
 }
 
 test "E2E: status --json probes via field 170 self-connect and reports unreachable" {
@@ -1156,6 +1165,7 @@ test "E2E: portmap surfaces Center 30043 same-account error and missing rule_id 
 
         try testing.expectEqual(Exit.remote, res.exit);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "30043") != null);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "same_account") != null);
     }
 
     // 2. portmap up missing RULE_ID -> Exit.no_device (4)

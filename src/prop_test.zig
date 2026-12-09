@@ -148,7 +148,13 @@ test "prop(aa6ef38): parseDeviceListResp msg_id 174/175 equivalence, group permu
                 gname = group_names[gidx];
             }
             dev_gids[di] = gid;
-            expected[di] = .{ .id = id_buf, .alias = alias, .online = rng.boolean(), .group = gname };
+            expected[di] = .{
+                .id = id_buf,
+                .alias = alias,
+                .online = rng.boolean(),
+                .same_account = rng.boolean(),
+                .group = gname,
+            };
         }
 
         // Encode groups AFTER machines in one payload and BEFORE machines in another.
@@ -172,6 +178,7 @@ test "prop(aa6ef38): parseDeviceListResp msg_id 174/175 equivalence, group permu
             if (dev.alias.len != 0) try mach.bytes(3, dev.alias);
             if (gid != 0) try mach.int(4, gid);
             try mach.int(6, @intFromBool(dev.online));
+            if (dev.same_account) try mach.int(17, 1);
             try res_a.bytes(3, mach.buf.items);
             try res_b.bytes(3, mach.buf.items);
         }
@@ -208,6 +215,8 @@ test "prop(aa6ef38): parseDeviceListResp msg_id 174/175 equivalence, group permu
             try testing.expectEqualStrings(exp.alias, b.alias);
             try testing.expectEqual(exp.online, a.online);
             try testing.expectEqual(exp.online, b.online);
+            try testing.expectEqual(exp.same_account, a.same_account);
+            try testing.expectEqual(exp.same_account, b.same_account);
             try testing.expectEqualStrings(exp.group, a.group);
             try testing.expectEqualStrings(exp.group, b.group);
             try testing.expect(std.mem.indexOf(u8, a.alias, "SUPER_SECRET") == null);

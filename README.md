@@ -27,7 +27,7 @@ todeskcli status --json
 todeskcli device list --json
 ```
 
-`status` 检查本机服务是否可达，`device list` 查询当前账号下的设备。后面的示例使用 `123456789` 作为设备码。也可以用账号设备列表中的别名。账号未自动识别时，给 `device list` 加上 `--user USER_ID`。
+`status` 检查本机服务是否可达，`device list` 查询当前账号下的设备（包含是否在线及是否登录同一账号 `same_account`）。后面的示例使用 `123456789` 作为设备码。也可以用账号设备列表中的别名。账号未自动识别时，给 `device list` 加上 `--user USER_ID`。
 
 ## 打开终端和执行命令
 
@@ -53,7 +53,7 @@ todeskcli file download 123456789 'C:\Users\Public\report.zip' ./report-copy.zip
 
 ## 端口转发
 
-在支持端口映射的 ToDesk 环境中，下面的命令把本机 `127.0.0.1:2222` 转发到远端设备的 `127.0.0.1:22`。远端需运行 SSH 服务。保持转发命令运行，再打开另一个终端连接。
+在支持端口映射的 ToDesk 环境中，被控端需登录同一个 ToDesk 账号（`device list` 中 `same_account` 为 `yes` / `true`）。下面的命令把本机 `127.0.0.1:2222` 转发到远端设备的 `127.0.0.1:22`。远端需运行 SSH 服务。保持转发命令运行，再打开另一个终端连接。
 
 ```sh
 todeskcli portmap 123456789 -L 127.0.0.1:2222:127.0.0.1:22
