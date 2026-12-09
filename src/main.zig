@@ -173,4 +173,6 @@ test {
     _ = @import("cmd/file.zig");
     _ = @import("cmd/debug.zig");
     _ = @import("e2e_test.zig");
+    _ = @import("prop_test.zig");
+    _ = @import("invariants_test.zig");
 }
